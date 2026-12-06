@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const assert = require('node:assert');
 const { spawn } = require('node:child_process');
+const { DatabaseSync } = require('node:sqlite');
 
 let file = null, sha = 0;
 const fake = http.createServer(async (req, res) => {
@@ -29,8 +30,12 @@ const dirs = [], procs = [];
 function start(port) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tracker-'));
   dirs.push(dir);
+  // no Rust log: otherwise a real output_log.txt on this PC adds its killers as players
+  const pre = new DatabaseSync(path.join(dir, 'tracker.db'));
+  pre.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT); INSERT INTO settings VALUES ('rust_log', '');");
+  pre.close();
   const p = spawn(process.execPath, ['--no-warnings', path.join(__dirname, 'server.js')],
-    { env: { ...process.env, PORT: port, DATA_DIR: dir, GH_API: 'http://127.0.0.1:8803' }, stdio: 'ignore' });
+    { env: { ...process.env, PORT: port, DATA_DIR: dir, GH_API: 'http://127.0.0.1:8803', CLAN_PORT: '0' }, stdio: 'ignore' });
   procs.push(p);
   return `http://127.0.0.1:${port}`;
 }

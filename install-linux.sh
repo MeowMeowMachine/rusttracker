@@ -4,11 +4,14 @@
 # Usage:  bash install-linux.sh             install / update service
 #         bash install-linux.sh --remove    remove service (data stays)
 # Options (env): PORT=8787  HOST=0.0.0.0 (LAN, default) or 127.0.0.1 (this machine only)
+#                CLAN_PORT=8790 (clan dashboard for your teammates, 0 = off)  CLAN_HOST=0.0.0.0
 #                DATA_DIR=<folder for tracker.db>, default: this folder
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PORT="${PORT:-8787}"
 HOST="${HOST:-0.0.0.0}"
+CLAN_PORT="${CLAN_PORT:-8790}"
+CLAN_HOST="${CLAN_HOST:-0.0.0.0}"
 DATA_DIR="${DATA_DIR:-$DIR}"
 SERVICE=/etc/systemd/system/player-tracker.service
 
@@ -56,6 +59,8 @@ User=$(id -un)
 WorkingDirectory=$DIR
 Environment=HOST=$HOST
 Environment=PORT=$PORT
+Environment=CLAN_HOST=$CLAN_HOST
+Environment=CLAN_PORT=$CLAN_PORT
 Environment=DATA_DIR=$DATA_DIR
 ExecStart=$(command -v node) --no-warnings $DIR/server.js
 Restart=always
@@ -72,4 +77,12 @@ systemctl --no-pager --lines=3 status player-tracker || true
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo
 echo "Fertig. Im Browser öffnen: http://${IP:-localhost}:$PORT/"
+if [ "$CLAN_PORT" != "0" ]; then
+  echo "Clan-Dashboard für dein Team: http://${IP:-localhost}:$CLAN_PORT/"
+  echo "  Clan-Passwort setzen: Tracker -> Einstellungen -> Clan-Dashboard."
+  echo "  Von außen erreichbar machen: nur Port $CLAN_PORT freigeben (Router oder VPN), nie $PORT."
+  if command -v ufw >/dev/null && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+    echo "  Firewall (ufw) ist aktiv:  sudo ufw allow $CLAN_PORT/tcp"
+  fi
+fi
 echo "Logs: journalctl -u player-tracker -f"

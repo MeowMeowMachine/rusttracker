@@ -65,6 +65,7 @@
     <button onclick="pollNow()">Jetzt abfragen</button>
     <button onclick="openSettings()">Einstellungen</button>
   </div>
+  <a class="item" href="/clan.html" target="_blank" style="margin-top:8px;color:var(--text);text-decoration:none;border:1px solid var(--line)" title="Wipe-Plan, Team, Kill-Feed, Farm – live für den ganzen Clan"><span class="dot ingame"></span>Clan-Dashboard öffnen<span class="sub" id="clanPortInfo"></span></a>
   <div class="err" id="pollErr"></div>
 
   <h3>Gruppen <button class="small" onclick="openDlg('dlgGroup')">+</button></h3>
@@ -140,6 +141,14 @@
   <label><input type="checkbox" name="sync_groups" style="width:auto"> neue Gruppen + Gruppen-Zuordnung</label>
   <label><input type="checkbox" name="sync_history" style="width:auto"> Verlauf (Messungen + Log)</label>
   <div class="row" style="margin-top:8px"><button type="button" onclick="syncNowUi(this)">Jetzt synchronisieren</button><span class="muted" id="syncInfo" style="font-size:12px"></span></div>
+  <h3>Clan-Dashboard</h3>
+  <div class="hint" id="clanInfo"></div>
+  <label>Clan-Passwort <span id="clanPwSet"></span></label>
+  <input name="clan_password" type="password" placeholder="leer lassen = nicht ändern" autocomplete="new-password">
+  <label><input type="checkbox" name="clan_password_clear" style="width:auto"> Passwort entfernen (dann kann jeder mit dem Link alles ändern)</label>
+  <label>Tode aus der Rust-Logdatei dieses PCs im Clan-Kill-Feed zeigen als</label>
+  <select name="clan_local_member"></select>
+  <div class="hint">Nur nötig, wenn Rust auf diesem PC läuft. Teammates nutzen den Clan-Agent (im Dashboard unter Kills).</div>
   <h3>Benachrichtigungen</h3>
   <div class="row"><button type="button" onclick="api('POST','/api/notify-test')">Test-Benachrichtigung senden</button><span class="hint">Beim Spieler „🔔 Notify“ anhaken: Meldung, wenn er online geht oder nicht mehr online ist.</span></div>
   <div class="err"></div>
@@ -189,6 +198,7 @@ function renderSidebar() {
   const p = S.poll;
   $('#pollInfo').textContent = (p.polling ? 'Frage gerade ab… ' : '') + 'Letzte Abfrage: ' + fmtTime(p.lastPoll) + ` · alle ${S.settings.interval_min} min`;
   $('#pollErr').textContent = [...(p.errors || []), ...(S.sync?.ok === false ? [`GitHub-Sync: ${S.sync.message}`] : [])].join('\n');
+  $('#clanPortInfo').textContent = S.settings.clan_port ? `Port ${S.settings.clan_port}` : '';
 
   // group I died to most recently comes first
   $('#groupList').innerHTML = [...S.groups].sort((a, b) => groupKilled(b.id) - groupKilled(a.id) || a.name.localeCompare(b.name)).map(g => {
@@ -583,6 +593,15 @@ function openSettings() {
   f.rust_log.value = st.rust_log || ''; f.gh_repo.value = st.gh_repo; f.gh_path.value = st.gh_path; f.sync_interval_min.value = st.sync_interval_min;
   for (const k of ['sync_enabled', 'sync_players', 'sync_servers', 'sync_groups', 'sync_history']) f[k].checked = st[k];
   $('#syncInfo').textContent = syncText();
+  $('#clanInfo').textContent = st.clan_port
+    ? `Läuft auf Port ${st.clan_port} (http://<IP dieses Rechners>:${st.clan_port}/). Für Teammates nur diesen Port freigeben, nie ${location.port || 8787}.`
+    : 'Eigener Port ist aus (CLAN_PORT=0). Das Dashboard ist nur hier unter /clan.html erreichbar.';
+  $('#clanPwSet').textContent = st.clan_password_env ? '(per CLAN_PASSWORD gesetzt)' : st.clan_password_set ? '(gesetzt)' : '(nicht gesetzt)';
+  f.clan_local_member.innerHTML = '<option value="">– niemand –</option>';
+  api('GET', '/api/clan/state?only=members').then(r => {
+    f.clan_local_member.innerHTML = '<option value="">– niemand –</option>' + r.members.filter(m => m.active)
+      .map(m => `<option value="${m.id}" ${m.id === st.clan_local_member ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
+  }).catch(() => {});
 }
 const syncText = () => S.sync?.last ? `${S.sync.ok ? '✓' : '✗'} ${fmtTime(S.sync.last)}: ${S.sync.message}` : '';
 async function syncNowUi(btn) {
@@ -613,6 +632,9 @@ const submitSettings = e => submitForm(e, async d => {
   for (const k of ['sync_enabled', 'sync_players', 'sync_servers', 'sync_groups', 'sync_history']) body[k] = f[k].checked;
   if (d.steam_key) body.steam_key = d.steam_key;
   if (d.gh_token) body.gh_token = d.gh_token;
+  if (d.clan_password) body.clan_password = d.clan_password;
+  body.clan_password_clear = f.clan_password_clear.checked;
+  body.clan_local_member = Number(d.clan_local_member) || '';
   await api('POST', '/api/settings', body);
 });
 
