@@ -109,7 +109,7 @@ async function api(method, url, body) {
   });
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && j.auth) { renderGate(); throw new Error(j.error || 'Bitte anmelden'); }
-  if (!r.ok) throw new Error(j.error || `Fehler ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(j.error || `Fehler ${r.status}`), { status: r.status });
   return j;
 }
 
@@ -1034,6 +1034,13 @@ async function start() {
     if (a.required && !a.ok) return renderGate();
     await start();
   } catch (e) {
-    if (!$('.gate')) $('#app').innerHTML = `<p class="boot">Dashboard nicht erreichbar: ${esc(e.message)}</p>`;
+    if ($('.gate')) return;
+    // 404 here: the page files are new but the running server is not (files are read from disk on every request)
+    $('#app').innerHTML = e.status === 404
+      ? `<div class="boot"><h1>Der Tracker muss neu gestartet werden</h1>
+          <p>Die Seite ist neu, aber der laufende Server kennt das Clan-Dashboard noch nicht. Er läuft noch mit der alten Version.</p>
+          <p>Windows: den Tracker beenden (im Task-Manager „Node.js“) und mit <code>start.cmd</code> oder <code>start-hidden.vbs</code> neu starten.<br>
+          Raspberry Pi: <code>sudo systemctl restart player-tracker</code></p><p>Danach diese Seite neu laden.</p></div>`
+      : `<p class="boot">Dashboard nicht erreichbar (${esc(e.message)}). Läuft der Tracker?</p>`;
   }
 })();

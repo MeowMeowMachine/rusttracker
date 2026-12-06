@@ -10,6 +10,8 @@ It also runs a **clan dashboard** for your Rust team on its own port (see below)
 - Autostart at login: `powershell -ExecutionPolicy Bypass -File install-autostart.ps1` (`-Remove` to undo)
 
 Then open http://127.0.0.1:8787 (other port: env var `PORT`).
+After updating the files (`git pull`), restart the tracker: a running process keeps the old code until then
+(end "Node.js" in the Task Manager, then start it again as above).
 
 ## Data sources
 - **Steam Web API** (key in Settings, free at steamcommunity.com/dev/apikey): online / offline / playing Rust.
@@ -88,6 +90,7 @@ the clan dashboard at `http://<server-ip>:8790/`.
 Options: `PORT=9000`, `HOST=127.0.0.1` (only this machine), `CLAN_PORT=8790` (`0` = off), `CLAN_HOST=0.0.0.0`,
 `DATA_DIR=/var/lib/player-tracker`, e.g. `CLAN_PORT=8800 bash install-linux.sh`. `bash install-linux.sh --remove` removes
 the service. Logs: `journalctl -u player-tracker -f`. Without systemd: `HOST=0.0.0.0 bash start.sh`.
+Update later: `git pull` in the folder, then `bash install-linux.sh` again (it restarts the service with the new code).
 
 Teammates outside your home network: best a VPN (Tailscale, ZeroTier, WireGuard) on the Pi and their PCs. Otherwise
 forward **only the clan port** (8790) in the router and set a clan password; never forward 8787 (the tracker has no login).

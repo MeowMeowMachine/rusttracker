@@ -71,7 +71,8 @@ WantedBy=multi-user.target
 UNIT
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now player-tracker
+sudo systemctl enable player-tracker
+sudo systemctl restart player-tracker  # restart, not just start: running this again after an update loads the new code
 sleep 2
 systemctl --no-pager --lines=3 status player-tracker || true
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
