@@ -30,11 +30,11 @@ function leftText(ts) {
   const s = Math.round(ts - nowS());
   if (s <= 0) return 'abgelaufen';
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  return h ? `${h} h ${String(m).padStart(2, '0')} min` : `${m}:${String(sec).padStart(2, '0')}`;
+  return h ? `${h} h ${String(m).padStart(2, '0')} min` : `${m}:${String(sec).padStart(2, '0')} min`;
 }
 
 // ---------- game vocabulary ----------
-const STATUS_DE = { ingame: 'spielt Rust', invisible: 'in Rust (Steam unsichtbar)', online: 'online, nicht in Rust', offline: 'offline', private: 'Steam-Profil privat', unknown: 'Status unbekannt' };
+const STATUS_DE = { ingame: 'spielt Rust', invisible: 'in Rust (Steam unsichtbar)', online: 'online, nicht in Rust', offline: 'offline', private: 'Steam-Profil privat', unknown: 'Status unbekannt', dead: 'im Spiel, tot' };
 const ONLINE = new Set(['online', 'ingame', 'invisible']);
 const PLAYING = new Set(['ingame', 'invisible']);
 const CAUSE_DE = { player: 'Spieler', Suicide: 'Selbstmord / F1 kill', Cold: 'Kälte', Heat: 'Hitze', Hunger: 'Hunger', Thirst: 'Durst', Drowned: 'Ertrunken', Fall: 'Sturz', Bleeding: 'Verblutet', Radiation: 'Strahlung', entity: 'Objekt, NPC oder Falle', Unbekannt: 'Unbekannt' };
@@ -68,8 +68,8 @@ const METHODS = [['rockets', 'Raketen'], ['c4', 'C4'], ['satchels', 'Satchels'],
 const SULFUR = { rockets: 1400, c4: 2200, satchels: 480, explo: 25 };
 
 // ---------- state ----------
-const S = { meta: null, members: [], tasks: [], deaths: [], farm: [], timers: [], activity: [], enemies: [], rev: 0, wipe_id: null };
-const SECTIONS = ['meta', 'members', 'tasks', 'deaths', 'farm', 'timers', 'activity', 'enemies'];
+const S = { meta: null, members: [], tasks: [], deaths: [], farm: [], timers: [], activity: [], enemies: [], rustplus: null, alarm: null, steam: null, rev: 0, wipe_id: null };
+const SECTIONS = ['meta', 'members', 'tasks', 'deaths', 'farm', 'timers', 'activity', 'enemies', 'rustplus', 'alarm', 'steam'];
 const ui = {
   view: 'home', wipe: null, me: Number(localStorage.getItem('clan_me')) || null, live: false, deferred: false,
   plan: { q: '', show: 'all', role: '', cat: '', member: '' }, newTask: false, openTask: null, editTask: null,
@@ -97,6 +97,11 @@ function avatar(m, size = '') {
 }
 const chip = id => { const r = roleOf(id); return `<span class="chip" style="--c:${esc(r.color)}">${esc(r.icon)} ${esc(r.id)}</span>`; };
 const dot = st => `<span class="dot ${esc(st || 'unknown')}" title="${esc(STATUS_DE[st] || 'kein Status')}"></span>`;
+// Rust+ knows best (in the game, alive or dead); otherwise the tracker's Steam status
+const memberState = m => (m.ingame ? (m.ingame.online ? (m.ingame.alive ? 'ingame' : 'dead') : 'offline') : m.status);
+const memberStatusText = m => (m.ingame
+  ? (m.ingame.online ? (m.ingame.alive ? 'im Spiel' : `im Spiel, tot ${m.ingame.since ? agoText(m.ingame.since) : ''}`) : 'nicht im Spiel')
+  : m.steam_id ? STATUS_DE[m.status] || 'Status kommt beim nächsten Abgleich' : 'ohne Steam-Profil');
 const memberOptions = (sel, empty = '') => (empty ? `<option value="">${esc(empty)}</option>` : '') +
   activeMembers().map(m => `<option value="${m.id}" ${m.id === Number(sel) ? 'selected' : ''}>${esc(m.name)}</option>`).join('');
 
@@ -156,6 +161,7 @@ function connect() {
     queueTimer = setTimeout(() => { const w = new Set(queued); queued.clear(); load(w, true).catch(() => {}); }, 120);
   });
   es.addEventListener('presence', e => { if (S.meta) { S.meta.presence = JSON.parse(e.data).members; renderTop(); } });
+  es.addEventListener('alarm', e => showAlarm(JSON.parse(e.data)));
   es.onerror = () => {
     setLive(false);
     wasDown = true;
@@ -178,6 +184,36 @@ function toast(text, kind = '') {
   $('#toasts').append(el);
   setTimeout(() => el.remove(), kind === 'error' ? 9000 : 6000);
 }
+
+// ---------- raid alarm in the browser: full-screen overlay + siren (stays on top of re-renders) ----------
+let sirenStop = null;
+function siren(seconds) {
+  sirenStop?.();
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator(), gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    gain.gain.value = 0.12;
+    osc.connect(gain).connect(ctx.destination);
+    for (let i = 0; i < seconds * 2; i++) osc.frequency.setValueAtTime(i % 2 ? 620 : 900, ctx.currentTime + i / 2);
+    osc.start();
+    osc.stop(ctx.currentTime + seconds);
+    osc.onended = () => ctx.close().catch(() => {});
+    sirenStop = () => { try { osc.stop(); } catch { /* stopped */ } sirenStop = null; };
+  } catch { /* no audio in this browser */ }
+}
+function showAlarm(a) {
+  let el = $('#alarm-overlay');
+  if (!el) { el = document.createElement('div'); el.id = 'alarm-overlay'; document.body.append(el); }
+  el.className = `alarm-overlay${a.test ? ' test' : ''}`;
+  el.innerHTML = `<div class="alarm-box" role="alertdialog" aria-labelledby="alarm-title" aria-describedby="alarm-text">
+    <h1 id="alarm-title">${a.test ? 'Test-Alarm' : 'RAID-ALARM'}</h1><p id="alarm-text">${esc(a.text)}</p><p class="muted">${esc(fmtFull(a.ts))}</p>
+    <div class="row">${a.test ? '' : '<button class="primary" data-act="alarm-ack">Ich kümmere mich</button>'}<button data-act="alarm-close">Schließen</button></div></div>`;
+  siren(a.test ? 3 : 30);
+  if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification(a.test ? 'Test-Alarm' : 'RAID-ALARM', { body: a.text, requireInteraction: !a.test });
+  el.querySelector('button')?.focus();
+}
+function closeAlarm() { sirenStop?.(); $('#alarm-overlay')?.remove(); }
 
 function setMe(id, reconnect = false) {
   ui.me = id || null;
@@ -232,20 +268,25 @@ const VIEWS = {
   team: { name: 'Team', fn: viewTeam },
   kills: { name: 'Kills', fn: viewKills },
   farm: { name: 'Farm', fn: viewFarm },
+  alarm: { name: 'Alarm & Rust+', fn: viewAlarm },
   raid: { name: 'Raid-Rechner', fn: viewRaid },
 };
 function nav() {
   const open = S.tasks.filter(t => t.status !== 'done');
   const mine = ui.me ? open.filter(t => t.assignees.includes(ui.me)).length : 0;
   const d24 = S.deaths.filter(d => nowS() - d.ts < 86400).length;
-  const badge = { plan: mine ? `${mine} für dich` : open.length ? `${open.length} offen` : '', kills: d24 ? `${d24} in 24 h` : '' };
+  const rp = S.rustplus;
+  const badge = {
+    plan: mine ? `${mine} für dich` : open.length ? `${open.length} offen` : '', kills: d24 ? `${d24} in 24 h` : '',
+    alarm: rp?.connected ? 'verbunden' : rp?.configured ? 'getrennt' : '',
+  };
   return `<nav class="tabs" aria-label="Bereiche">${Object.entries(VIEWS).map(([id, v]) =>
     `<a href="#${id}" class="${ui.view === id ? 'on' : ''}" ${ui.view === id ? 'aria-current="page"' : ''}>${v.name}${badge[id] ? ` <small>${badge[id]}</small>` : ''}</a>`).join('')}</nav>`;
 }
 function banners() {
   return [
     S.meta.wipe.id !== S.meta.current_wipe_id && '<div class="banner">Du siehst einen archivierten Wipe. <button data-act="wipe-current">Zum aktuellen Wipe</button></div>',
-    !S.meta.auth_required && '<div class="banner warn">Es ist kein Clan-Passwort gesetzt, also kann jeder mit dem Link alles ändern. Setzen: im Tracker (Port 8787) unter Einstellungen, Abschnitt Clan-Dashboard.</div>',
+    !S.meta.auth_required && `<div class="banner warn">Es ist kein Clan-Passwort gesetzt, also kann jeder mit dem Link alles ändern. Setzen: im Tracker (Port ${S.meta.tracker_port || 8787}) unter Einstellungen, Abschnitt Clan-Dashboard.</div>`,
     !ui.me && activeMembers().length && '<div class="banner">Wähle oben bei „Ich bin“ deinen Namen, damit Häkchen und Einträge dir zugeordnet werden.</div>',
     !activeMembers().length && '<div class="banner">Noch keine Mitglieder. <a href="#team">Unter Team</a> zuerst euch alle eintragen.</div>',
   ].filter(Boolean).join('');
@@ -342,6 +383,7 @@ function viewHome() {
       </div>
     </div>
     <aside class="col-side">
+      ${raidBox()}
       ${w.server || w.base ? `<section class="plate"><h2>Wipe-Infos</h2>${wipeFacts(w)}</section>` : ''}
       <section class="plate"><h2>Team</h2>${teamMini()}</section>
       <section class="plate"><h2>Gegner-Radar</h2>${radar()}</section>
@@ -355,14 +397,35 @@ function wipeFacts(w) {
   return `<dl class="wipe-facts">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
 }
 function teamMini() {
-  const rank = m => (PLAYING.has(m.status) ? 0 : ONLINE.has(m.status) ? 1 : 2);
+  const rank = m => ({ dead: 0, ingame: 1, invisible: 1, online: 2 }[memberState(m)] ?? 3);
   const ms = activeMembers().sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   if (!ms.length) return '<p class="empty">Noch niemand im Team. <a href="#team">Mitglieder anlegen</a></p>';
   return `<ul class="mini-team">${ms.map(m => {
     const doing = S.tasks.find(t => t.status === 'doing' && t.assignees.includes(m.id));
-    const sub = doing ? `<span class="sub doing">dran an: ${esc(doing.title)}</span>` : `<span class="sub">${esc(m.focus || (m.steam_id ? STATUS_DE[m.status] || 'Status kommt gleich' : 'ohne Steam-Profil'))}</span>`;
-    return `<li>${avatar(m, 'sm')}<span class="nm">${esc(m.name)}</span><span class="badges">${agentOn(m) ? '<span title="Clan-Agent läuft">Agent</span>' : ''}${dot(m.status)}</span>${sub}</li>`;
+    const sub = doing ? `<span class="sub doing">dran an: ${esc(doing.title)}</span>` : `<span class="sub">${esc(m.focus || memberStatusText(m))}</span>`;
+    return `<li>${avatar(m, 'sm')}<span class="nm">${esc(m.name)}</span><span class="badges" title="${esc(memberStatusText(m))}">${agentOn(m) ? '<span title="Clan-Agent läuft">Agent</span>' : ''}${dot(memberState(m))}</span>${sub}</li>`;
   }).join('')}</ul>`;
+}
+const alarmChannels = () => { const a = S.alarm || {}; return [a.ntfy_url && 'Push (ntfy)', a.discord_set && 'Discord', a.callmebot && 'Telegram-Anruf', a.twilio_set && 'Handy-Anruf'].filter(Boolean); };
+function upkeepText(d) {
+  if (!d.has_protection) return '<span class="bad">kein Upkeep, Base verfällt!</span>';
+  return d.protection_expiry > nowS()
+    ? `<span class="${d.protection_expiry - nowS() < 7200 ? 'bad' : ''}">reicht noch <span data-until="${d.protection_expiry}">${leftText(d.protection_expiry)}</span></span>`
+    : '<span class="bad">abgelaufen</span>';
+}
+function raidBox() {
+  const rp = S.rustplus, al = S.alarm;
+  if (!rp || !al) return '';
+  const armed = rp.devices.filter(d => d.type === 2 && d.role === 'raid'), tc = rp.devices.find(d => d.type === 3 && d.role === 'tc');
+  const channels = alarmChannels();
+  const status = rp.connected ? `<span class="ok">Rust+ verbunden</span> mit ${esc(rp.info?.name || 'dem Server')}`
+    : rp.configured ? `<span class="bad">Rust+ getrennt</span>${rp.error ? `: ${esc(rp.error)}` : ''}` : 'Rust+ ist noch nicht gekoppelt.';
+  return `<section class="plate raid-box ${rp.connected && armed.length && channels.length ? 'armed' : ''}"><h2>Raid-Alarm <a href="#alarm">Einrichten</a></h2>
+    <p class="status">${status}</p>
+    <dl class="wipe-facts"><dt>Auslöser</dt><dd>${armed.length ? `${armed.length} Smart Alarm${armed.length > 1 ? 's' : ''}` : 'kein Smart Alarm'}${al.chat_command ? ', <code>!raid</code> im Team-Chat' : ''}, Knopf hier</dd>
+      <dt>Kanäle</dt><dd>${channels.length ? esc(channels.join(', ')) : 'noch keine eingerichtet'}</dd>
+      ${tc ? `<dt>Upkeep</dt><dd>${upkeepText(tc)}</dd>` : ''}</dl>
+    <button class="alarm-btn" data-act="alarm-trigger">Raid melden: alle alarmieren</button></section>`;
 }
 function radar() {
   if (!S.enemies.length) return '<p class="empty">Noch keine Gegner. Im Kill-Feed bei einem Killer auf „Beobachten“ klicken oder im Tracker Gruppen anlegen.</p>';
@@ -461,15 +524,17 @@ function memberRow(m) {
   const deaths = S.deaths.filter(d => d.member_id === m.id).length;
   const farm = [...farmTotals((ts, mid) => mid === m.id)].sort((a, b) => b[1] - a[1]).slice(0, 3);
   const editing = ui.editMember === m.id;
-  const status = m.steam_id ? STATUS_DE[m.status] || 'Status kommt beim nächsten Abgleich' : 'ohne Steam-Profil';
-  return `<li class="member ${PLAYING.has(m.status) ? 'on' : ''}">
+  const st = memberState(m), sv = n => (S.steam?.wipe || []).find(r => r.member_id === m.id && r.name === n)?.value || 0;
+  const contacts = !m.alarm ? 'kein Raid-Alarm' : [m.phone && 'Anruf', m.telegram && 'Telegram-Anruf'].filter(Boolean).join(' + ') || 'Alarm nur per Push';
+  return `<li class="member ${st === 'ingame' || st === 'invisible' ? 'on' : st === 'dead' ? 'dead' : ''}">
     ${avatar(m, 'lg')}
     <div>
       <div class="mline"><span class="mname">${esc(m.name)}</span>${m.id === ui.me ? '<span class="you">du</span>' : ''}
-        <span class="badge">${dot(m.status)} ${esc(status)}</span>${agentBadge(m)}</div>
+        <span class="badge">${dot(st)} ${esc(memberStatusText(m))}</span>${agentBadge(m)}<span class="badge">${esc(contacts)}</span></div>
       <div class="mtags">${m.tags.map(chip).join('') || '<span class="muted">Noch keine Rollen</span>'}</div>
       ${m.focus ? `<p class="focus">Fokus: ${esc(m.focus)}</p>` : ''}
-      <div class="mstats"><span>${open.length} offen</span><span>${done} erledigt</span><span>${deaths} Tode</span>${farm.map(([r, n]) => `<span>${esc(res(r).icon)} ${short(n)} ${esc(res(r).name)}</span>`).join('')}</div>
+      <div class="mstats"><span>${open.length} offen</span><span>${done} erledigt</span><span>${deaths} Tode</span>${farm.map(([r, n]) => `<span>${esc(res(r).icon)} ${short(n)} ${esc(res(r).name)}</span>`).join('')}
+        ${sv('kill_player') || sv('deaths') ? `<span title="laut Steam, dieser Wipe">Steam: ${num(sv('kill_player'))} Kills, ${num(sv('deaths'))} Tode</span>` : ''}</div>
       ${open.length ? `<ol class="prio-list" aria-label="Aufgaben von ${esc(m.name)} nach Priorität">${open.slice(0, 5).map(t => `<li class="p${t.priority}"><span class="prio">${esc(prioName(t.priority))}</span><span>${esc(t.title)}${t.status === 'doing' ? ' <span class="st doing">läuft</span>' : ''}</span></li>`).join('')}${open.length > 5 ? `<li class="muted">und ${open.length - 5} weitere</li>` : ''}</ol>` : ''}
       ${editing ? memberEditor(m) : ''}
     </div>
@@ -483,7 +548,7 @@ function agentBadge(m) {
 }
 function memberEditor(m) {
   const k = `m${m.id}`;
-  const d = (ui.drafts[k] ||= { name: m.name, steam: m.steam_id || '', focus: m.focus || '', tags: [...m.tags], custom: '' });
+  const d = (ui.drafts[k] ||= { name: m.name, steam: m.steam_id || '', focus: m.focus || '', tags: [...m.tags], custom: '', phone: '', telegram: '', alarm: !!m.alarm });
   const custom = d.tags.filter(t => !S.meta.roles.some(r => r.id === t));
   return `<form class="editor grid-form" data-submit="member-save" data-id="${m.id}" data-draft-key="${k}">
     <label>Name<input data-draft="name" value="${esc(d.name)}" maxlength="40" required></label>
@@ -493,6 +558,13 @@ function memberEditor(m) {
       ${S.meta.roles.map(r => `<button type="button" class="chip ${d.tags.includes(r.id) ? '' : 'off'}" style="--c:${esc(r.color)}" data-act="draft-toggle" data-key="tags" data-val="${esc(r.id)}" aria-pressed="${d.tags.includes(r.id)}">${esc(r.icon)} ${esc(r.id)}</button>`).join('')}
       ${custom.map(t => `<button type="button" class="chip" data-act="draft-toggle" data-key="tags" data-val="${esc(t)}" aria-pressed="true" title="Entfernen">🏷️ ${esc(t)} ×</button>`).join('')}
       <span class="custom-tag"><input data-draft="custom" value="${esc(d.custom)}" maxlength="24" placeholder="Eigener Tag" aria-label="Eigener Tag"><button type="button" data-act="tag-add">Hinzufügen</button></span>
+    </fieldset>
+    <fieldset class="wide contacts"><legend>Raid-Alarm</legend>
+      <label class="check-line"><input type="checkbox" data-draft-check="alarm" ${d.alarm ? 'checked' : ''}> bei einem Raid anrufen bzw. alarmieren</label>
+      <label>Handynummer für den Anruf<input data-draft="phone" value="${esc(d.phone)}" inputmode="tel" autocomplete="off" placeholder="${m.phone ? `gespeichert: ${esc(m.phone)}` : '+4915112345678'}"></label>
+      <label>Telegram für den Telegram-Anruf<input data-draft="telegram" value="${esc(d.telegram)}" autocomplete="off" placeholder="${m.telegram ? `gespeichert: ${esc(m.telegram)}` : '@deinname'}"></label>
+      ${m.phone || m.telegram ? `<button type="button" data-act="contacts-clear" data-id="${m.id}">Nummer und Telegram löschen</button>` : ''}
+      <p class="hint">Wird nur für den Raid-Alarm genutzt und anderen nie ganz angezeigt.</p>
     </fieldset>
     <div class="row wide"><button class="primary" type="submit">Speichern</button><button type="button" data-act="member-edit" data-id="${m.id}">Abbrechen</button><button type="button" class="danger" data-act="member-remove" data-id="${m.id}">Aus dem Team nehmen</button></div>
   </form>`;
@@ -519,6 +591,7 @@ function viewKills() {
     </div>
     <aside class="col-side">
       <section class="plate"><h2>Wer uns am meisten tötet</h2>${nemesisTable(players)}</section>
+      ${steamKD()}
       <section class="plate"><h2>Tode pro Mitglied</h2>${perMember.length ? bars(perMember.map(([id, n]) => [`${avatar(M(id), 'xs')} ${esc(mName(id))}`, n]), 'var(--blood)') : '<p class="empty">Keine.</p>'}</section>
       <section class="plate"><h2>Waffen gegen uns</h2>${weapons.size ? bars([...weapons].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([w, n]) => [esc(w), n]), 'var(--rust-hi)') : '<p class="empty">Waffen stehen erst mit Combatlog fest.</p>'}</section>
       <section class="plate"><h2>Tode nach Uhrzeit</h2>${hourBars(list)}</section>
@@ -574,6 +647,15 @@ function nemesisTable(players) {
     <div class="nright"><b>${e.n}× getötet</b>${ago(e.last)}
       ${e.steam ? (e.tracked ? '<span class="muted">wird beobachtet</span>' : `<button data-act="track" data-steam="${esc(e.steam)}" data-name="${esc(e.name || '')}">Beobachten</button>`) : ''}</div>
   </li>`).join('')}</ul>`;
+}
+// kills and deaths per member from Steam stats (also counts kills, which the game log does not show)
+function steamKD() {
+  const w = S.steam?.wipe || [], val = (mid, n) => w.find(r => r.member_id === mid && r.name === n)?.value || 0;
+  const rows = activeMembers().map(m => [m, val(m.id, 'kill_player'), val(m.id, 'deaths'), val(m.id, 'headshot')]).filter(r => r[1] || r[2]);
+  if (!rows.length) return '';
+  return `<section class="plate"><h2>K/D laut Steam</h2><table><thead><tr><th>Mitglied</th><th class="num">Kills</th><th class="num">Tode</th><th class="num">K/D</th></tr></thead><tbody>
+    ${rows.sort((a, b) => b[1] - a[1]).map(([m, k, d, h]) => `<tr><td>${avatar(m, 'xs')} ${esc(m.name)}</td><td class="num" title="${num(h)} Headshots">${num(k)}</td><td class="num">${num(d)}</td><td class="num">${(k / Math.max(1, d)).toFixed(2).replace('.', ',')}</td></tr>`).join('')}
+  </tbody></table><p class="hint">Seit der ersten Steam-Abfrage in diesem Wipe, auf allen Servern.</p></section>`;
 }
 // rows: [labelHtml (already escaped), number]
 function bars(rows, color) {
@@ -634,6 +716,7 @@ function viewFarm() {
     </div>
     <p class="hint">${forId ? `Ein Klick auf +500 usw. trägt die Menge sofort für ${esc(mName(forId))} ein.` : 'Oben bei „Für“ oder „Ich bin“ einen Namen wählen.'} Die Zahl unten rechts im Feld ist die Clan-Summe ${ui.farm.range === '24h' ? 'der letzten 24 Stunden' : 'in diesem Wipe'}.</p>
   </section>
+  <div class="split section">${steamBox()}${baseStock()}</div>
   <section class="section"><h2>Wer hat was gefarmt</h2>${leaderboard(entries)}</section>
   <div class="split">
     <section class="section"><h2>${esc(sel.icon)} ${esc(sel.name)}: Rangliste</h2>${rankBars(entries, sel.id)}</section>
@@ -675,7 +758,162 @@ function dayBars(rid) {
 }
 function recentFarm(entries) {
   if (!entries.length) return '<p class="empty">Keine Einträge.</p>';
-  return `<ul class="recent">${entries.slice(0, 40).map(([id, ts, mid, r, a, note]) => `<li>${avatar(M(mid), 'xs')}<span><b>${esc(mName(mid))}</b>: +${num(a)} ${esc(res(r).icon)} ${esc(res(r).name)}${note ? ` <span class="muted">(${esc(note)})</span>` : ''}</span>${ago(ts)}<button class="danger" data-act="farm-del" data-id="${id}" aria-label="Eintrag löschen" title="Eintrag löschen">×</button></li>`).join('')}</ul>`;
+  return `<ul class="recent">${entries.slice(0, 40).map(([id, ts, mid, r, a, note, src]) => `<li>${avatar(M(mid), 'xs')}<span><b>${esc(mName(mid))}</b>: +${num(a)} ${esc(res(r).icon)} ${esc(res(r).name)}${src === 'steam' ? '<span class="src" title="automatisch aus der Steam-Statistik">Steam</span>' : note ? ` <span class="muted">(${esc(note)})</span>` : ''}</span>${ago(ts)}<button class="danger" data-act="farm-del" data-id="${id}" aria-label="Eintrag löschen" title="Eintrag löschen">×</button></li>`).join('')}</ul>`;
+}
+// automatic farm log: Steam stats per member
+function steamBox() {
+  const st = S.steam;
+  if (!st) return '';
+  if (!st.key_set) return `<section class="plate"><h2>Automatisch über Steam</h2>
+    <p>Das Dashboard kann jedem Mitglied automatisch eintragen, was es geerntet hat (Holz, Stein, Erze, Scrap …), aus der Rust-Statistik bei Steam. Dafür braucht der Tracker einen kostenlosen Steam-Web-API-Key: holen unter <a href="https://steamcommunity.com/dev/apikey" target="_blank" rel="noopener noreferrer">steamcommunity.com/dev/apikey</a> und im Tracker (Port ${S.meta.tracker_port || 8787}) unter Einstellungen eintragen.</p></section>`;
+  const rows = activeMembers().map(m => {
+    const s = st.status.find(x => x.member_id === m.id);
+    const txt = !m.steam_id ? '<span class="muted">keine Steam-ID (unter Team eintragen)</span>' : !s ? '<span class="muted">noch nicht abgefragt</span>'
+      : s.ok ? `<span class="ok">✓</span> ${ago(s.ts)}${s.first ? ' <span class="muted">(Startwert gesetzt)</span>' : ''}` : `<span class="bad">${esc(s.error)}</span>`;
+    return `<tr><td>${avatar(m, 'xs')} ${esc(m.name)}</td><td>${txt}</td></tr>`;
+  }).join('');
+  return `<section class="plate"><h2>Automatisch über Steam <button data-act="steam-poll" ${st.running ? 'disabled' : ''}>Jetzt abrufen</button></h2>
+    <p class="hint">Alle 10 Minuten holt das Dashboard die Rust-Statistik jedes Mitglieds von Steam und trägt neu Geerntetes ein. Die erste Abfrage setzt nur den Startwert. Zählt auf allen Servern; nötig ist im Steam-Profil „Spieldetails: öffentlich“.</p>
+    <table class="steam-table"><tbody>${rows || '<tr><td class="muted">Noch keine Mitglieder.</td></tr>'}</tbody></table>
+    <label class="check-line"><input type="checkbox" data-change="steam-enabled" ${st.enabled ? 'checked' : ''}> automatisch abrufen</label></section>`;
+}
+// what is in the base: Rust+ storage monitors (TC and boxes)
+function baseStock() {
+  const mons = (S.rustplus?.devices || []).filter(d => d.type === 3);
+  if (!mons.length) return `<section class="plate"><h2>In der Base</h2><p class="hint">Mit Rust+ und einem Storage Monitor am TC oder an einer Kiste steht hier automatisch, was in der Base liegt, und wie lange der Upkeep reicht. <a href="#alarm">Rust+ einrichten</a></p></section>`;
+  return `<section class="plate"><h2>In der Base <span class="muted">laut Rust+</span></h2>${mons.map(d => {
+    const sum = new Map();
+    for (const it of d.items || []) if (!it.blueprint) sum.set(it.itemId, { ...it, quantity: (sum.get(it.itemId)?.quantity || 0) + it.quantity });
+    return `<div class="stock"><h3>${esc(d.name)}${d.updated ? ` <span class="muted">${ago(d.updated)}</span>` : ''}</h3>
+      ${d.role === 'tc' ? `<p class="upkeep">Upkeep: ${upkeepText(d)}</p>` : ''}${d.error ? `<p class="bad">${esc(d.error)}</p>` : ''}
+      <div class="slots">${[...sum.values()].sort((a, b) => b.quantity - a.quantity).map(it => `<span class="slot" title="${esc(it.name)}: ${num(it.quantity)}"><span class="nm">${esc(it.name)}</span>${it.resource ? esc(res(it.resource).icon) : '📦'}<span class="qty">${short(it.quantity)}</span></span>`).join('') || '<p class="empty">leer</p>'}</div></div>`;
+  }).join('')}</section>`;
+}
+
+// ---------- alarm & Rust+ ----------
+function viewAlarm() {
+  const rp = S.rustplus, al = S.alarm;
+  if (!rp || !al) return '<p class="empty">Lädt …</p>';
+  return `<div class="cols">
+    <div>
+      ${rpSection(rp)}
+      ${rp.configured ? devicesSection(rp) : ''}
+      ${rp.configured ? `<div class="split">${teamGame(rp)}${chatBox(rp)}</div>` : ''}
+    </div>
+    <aside class="col-side">${channelsBox(al)}${alarmLog(al)}</aside>
+  </div>`;
+}
+function rpSection(rp) {
+  const info = rp.info;
+  const facts = rp.configured ? `<dl class="wipe-facts">
+      <dt>Server</dt><dd>${esc(info?.name || `${rp.server.ip}:${rp.server.port}`)}</dd>
+      ${info ? `<dt>Spieler</dt><dd>${info.players} von ${info.maxPlayers}${info.queuedPlayers ? `, ${info.queuedPlayers} warten` : ''}</dd>
+        <dt>Map</dt><dd>${esc(info.map)}, Größe ${info.mapSize}</dd>${info.wipeTime ? `<dt>Server-Wipe</dt><dd>${esc(fmtFull(info.wipeTime))}</dd>` : ''}` : ''}
+      <dt>Gekoppelt von</dt><dd>${esc(rp.server.player)}${rp.server.proxy ? ', über Facepunch-Proxy' : ''}</dd>
+      ${rp.error ? `<dt>Problem</dt><dd class="bad">${esc(rp.error)}</dd>` : ''}</dl>
+    <div class="row"><button data-act="rp-reconnect">Neu verbinden</button><button data-act="rp-setup">${ui.rpSetup ? 'Koppeln schließen' : 'Neu koppeln oder Geräte dazu'}</button><button class="danger" data-act="rp-remove">Rust+ trennen</button></div>` : '';
+  return `<section class="section"><h2>Rust+ ${rp.connected ? '<span class="ok">verbunden</span>' : rp.configured ? '<span class="bad">getrennt, verbinde neu …</span>' : 'koppeln'}</h2>
+    ${facts}${!rp.configured || ui.rpSetup ? pairingHelp() : ''}</section>`;
+}
+function pairingHelp() {
+  const f = ui.f;
+  return `<div class="pairing">
+    <p>Rust+ ist die offizielle Schnittstelle der Rust+-App. Der Pi spricht damit direkt mit dem Rust-Server, das Spiel selbst bleibt unangetastet. Koppeln muss <b>einmal</b> ein Clan-Mitglied, am besten wer die Base-Elektrik baut:</p>
+    <ol class="steps">
+      <li>Am PC eine Konsole öffnen und <code>npx @liamcottle/rustplus.js fcm-register</code> ausführen (braucht Node.js). Es öffnet sich der Steam-Login für Rust+.</li>
+      <li>Danach <code>npx @liamcottle/rustplus.js fcm-listen</code> starten und offen lassen.</li>
+      <li>In Rust: <b>ESC → Rust+ → Pair with Server</b>. In der Konsole erscheint eine Meldung mit ip, port, playerId und playerToken.</li>
+      <li>Den Smart Alarm und den Storage Monitor am TC anschauen, <b>E gedrückt halten → Pair</b>. Für jedes Gerät kommt eine Meldung mit entityId.</li>
+      <li>Alle Meldungen aus der Konsole kopieren und hier einfügen.</li>
+    </ol>
+    <form data-submit="rp-pairing" class="grid-form">
+      <label class="wide">Pairing-Meldungen<textarea data-model="f.rpPaste" rows="6" spellcheck="false" placeholder='{ "ip": "1.2.3.4", "port": "28082", "playerId": "7656…", "playerToken": "-123…" }'>${esc(f.rpPaste || '')}</textarea></label>
+      <label class="check-line wide"><input type="checkbox" data-model-check="f.rpProxy" ${f.rpProxy ? 'checked' : ''}> über den Facepunch-Proxy verbinden (nur falls die direkte Verbindung nicht klappt)</label>
+      <div class="row wide"><button class="primary" type="submit">Übernehmen</button><button type="button" data-act="rp-manual">${ui.rpManual ? 'Felder ausblenden' : 'Werte von Hand eingeben'}</button></div>
+    </form>
+    ${ui.rpManual ? `<form data-submit="rp-manual" class="grid-form manual">
+      <label>IP des Rust-Servers<input data-model="f.rpIp" value="${esc(f.rpIp || '')}" autocomplete="off"></label>
+      <label>App-Port (port)<input data-model="f.rpPort" value="${esc(f.rpPort || '')}" inputmode="numeric" autocomplete="off"></label>
+      <label>SteamID64 (playerId)<input data-model="f.rpPlayer" value="${esc(f.rpPlayer || '')}" inputmode="numeric" autocomplete="off"></label>
+      <label>Player-Token (playerToken)<input data-model="f.rpToken" value="${esc(f.rpToken || '')}" inputmode="numeric" autocomplete="off"></label>
+      <div class="row wide"><button class="primary" type="submit">Verbinden</button></div></form>` : ''}
+    <p class="hint">Der Player-Token bleibt auf dem Server und wird nie wieder angezeigt. Er gibt Zugriff auf die Rust+-Daten dieses Spielers (Team, Team-Chat, gekoppelte Geräte), nicht auf seinen Steam-Account.</p>
+  </div>`;
+}
+const DEVICE_TYPES = { 1: 'Smart Switch', 2: 'Smart Alarm', 3: 'Storage Monitor' };
+function devicesSection(rp) {
+  const role = d => (d.type === 2
+    ? `<select data-dev-role="${d.entity_id}" aria-label="Rolle von ${esc(d.name)}"><option value="raid" ${d.role === 'raid' ? 'selected' : ''}>löst Raid-Alarm aus</option><option value="off" ${d.role !== 'raid' ? 'selected' : ''}>nur anzeigen</option></select>`
+    : d.type === 3 ? `<select data-dev-role="${d.entity_id}" aria-label="Rolle von ${esc(d.name)}"><option value="tc" ${d.role === 'tc' ? 'selected' : ''}>am TC (Upkeep)</option><option value="box" ${d.role !== 'tc' ? 'selected' : ''}>an einer Kiste</option></select>` : '');
+  const state = d => (d.error ? `<span class="bad">${esc(d.error)}</span>`
+    : d.type === 1 ? (d.value ? '<span class="ok">an</span>' : 'aus')
+    : d.type === 2 ? (d.value ? '<span class="bad">ausgelöst</span>' : 'ruhig')
+    : d.type === 3 ? `${(d.items || []).length} Stapel${d.role === 'tc' ? `, Upkeep ${upkeepText(d)}` : ''}` : 'wird abgefragt');
+  return `<section class="section"><h2>Gekoppelte Geräte <span class="muted">${rp.devices.length}</span></h2>
+    ${rp.devices.length ? `<div class="board-wrap"><table class="devices"><thead><tr><th>Gerät</th><th>Zustand</th><th>Rolle</th><th></th></tr></thead><tbody>
+      ${rp.devices.map(d => `<tr><td><b>${esc(d.name)}</b><br><span class="muted">${esc(DEVICE_TYPES[d.type] || 'Gerät')}, ID ${d.entity_id}${d.updated ? `, ${agoText(d.updated)}` : ''}</span></td>
+        <td>${state(d)}</td><td>${role(d)}</td>
+        <td><span class="row">${d.type === 1 ? `<button data-act="dev-switch" data-id="${d.entity_id}" data-v="${d.value ? 0 : 1}" ${rp.connected ? '' : 'disabled'}>${d.value ? 'Ausschalten' : 'Einschalten'}</button>` : ''}
+          <button data-act="dev-rename" data-id="${d.entity_id}">Umbenennen</button><button class="danger" data-act="dev-del" data-id="${d.entity_id}" aria-label="${esc(d.name)} entfernen" title="Entfernen">×</button></span></td></tr>`).join('')}
+    </tbody></table></div>` : '<p class="empty">Noch keine Geräte. Im Spiel einen Smart Alarm, Storage Monitor oder Smart Switch koppeln (anschauen, E gedrückt halten, Pair) und die Meldung oben einfügen.</p>'}
+    <p class="hint">Raid-Alarm im Spiel: Seismic Sensor (Workbench 2) an die Base bauen, mit Strom an einen Smart Alarm hängen und den Smart Alarm koppeln. Der Sensor meldet Explosionen in der Nähe, der Smart Alarm löst hier den Alarm für alle aus.</p>
+  </section>`;
+}
+function teamGame(rp) {
+  const t = rp.team || [];
+  return `<section class="section"><h2>Team im Spiel <span class="muted">${t.filter(m => m.isOnline).length} online</span></h2>
+    <ul class="mini-team">${t.map(m => {
+      const cm = S.members.find(x => x.steam_id === m.steamId);
+      const st = m.isOnline ? (m.isAlive ? 'ingame' : 'dead') : 'offline';
+      return `<li>${avatar(cm || { id: 0, name: m.name }, 'sm')}<span class="nm">${esc(m.name)}</span><span class="badges">${dot(st)}</span>
+        <span class="sub">${m.isOnline ? (m.isAlive ? 'online, lebt' : `online, tot (gestorben ${agoText(m.deathTime)})`) : 'offline'}${cm ? '' : ', nicht im Dashboard'}</span></li>`;
+    }).join('') || '<li class="empty">Kein Team: der gekoppelte Spieler ist in keinem Team.</li>'}</ul></section>`;
+}
+function chatBox(rp) {
+  return `<section class="section"><h2>Team-Chat im Spiel</h2>
+    <ol class="chat">${[...rp.chat].reverse().map(c => `<li><b>${esc(c.name)}:</b> ${esc(c.message)}${ago(c.ts)}</li>`).join('') || '<li class="empty">Noch keine Nachrichten.</li>'}</ol>
+    <form data-submit="chat-send" class="chat-form"><input data-model="f.chatMsg" value="${esc(ui.f.chatMsg || '')}" maxlength="200" placeholder="Nachricht an den Team-Chat im Spiel" aria-label="Nachricht an den Team-Chat"><button type="submit" ${rp.connected ? '' : 'disabled'}>Senden</button></form>
+    ${S.alarm?.chat_command ? '<p class="hint">Wer im Spiel <code>!raid</code> in den Team-Chat schreibt, alarmiert alle.</p>' : ''}</section>`;
+}
+function channelsBox(al) {
+  const f = ui.f, saved = on => (on ? ' <span class="ok">gespeichert</span>' : '');
+  const pick = (k, v) => (f[k] !== undefined ? f[k] : v);
+  return `<section class="plate"><h2>Alarm-Kanäle</h2>
+    <form data-submit="alarm-save" class="alarm-form">
+      <fieldset><legend>Push aufs Handy (ntfy, kostenlos)</legend>
+        <label>ntfy-Thema<input data-model="f.alNtfy" value="${esc(pick('alNtfy', al.ntfy_url))}" placeholder="https://ntfy.sh/geheimes-thema" autocomplete="off"></label>
+        <span class="row"><button type="button" data-act="ntfy-topic">Geheimes Thema erzeugen</button></span>
+        <p class="hint">Jeder installiert die App <b>ntfy</b> (Android/iOS), tippt auf + und abonniert genau dieses Thema. In der App für Priorität 5 (dringend) einen lauten Klingelton wählen und „Bitte nicht stören“ übergehen lassen.</p>
+      </fieldset>
+      <fieldset><legend>Discord</legend>
+        <label>Webhook-Adresse${saved(al.discord_set)}<input data-model="f.alDiscord" value="${esc(f.alDiscord || '')}" placeholder="${al.discord_set ? 'leer lassen = behalten' : 'https://discord.com/api/webhooks/…'}" autocomplete="off"></label>
+      </fieldset>
+      <fieldset><legend>Telegram-Anruf (CallMeBot, kostenlos)</legend>
+        <label class="check-line"><input type="checkbox" data-model-check="f.alCallmebot" ${pick('alCallmebot', al.callmebot) ? 'checked' : ''}> bei einem Raid alle mit Telegram-Namen anrufen</label>
+        <p class="hint">Ruft über Telegram an und liest den Alarm vor. Jeder erlaubt CallMeBot einmal (<a href="https://www.callmebot.com/?p=5310" target="_blank" rel="noopener noreferrer">Anleitung</a>) und trägt unter Team seinen Telegram-Namen ein. Inoffizieller Dienst ohne Garantie.</p>
+      </fieldset>
+      <fieldset><legend>Echter Handy-Anruf (Twilio, kostenpflichtig)</legend>
+        <label>Account SID${saved(al.twilio_sid_set)}<input data-model="f.alTwSid" value="${esc(f.alTwSid || '')}" placeholder="${al.twilio_sid_set ? 'leer lassen = behalten' : 'AC…'}" autocomplete="off"></label>
+        <label>Auth Token${saved(al.twilio_token_set)}<input type="password" data-model="f.alTwToken" value="${esc(f.alTwToken || '')}" placeholder="${al.twilio_token_set ? 'leer lassen = behalten' : ''}" autocomplete="new-password"></label>
+        <label>Twilio-Nummer (ruft an)<input data-model="f.alTwFrom" value="${esc(pick('alTwFrom', al.twilio_from))}" placeholder="+4930…" autocomplete="off"></label>
+        <p class="hint">Ruft jede unter Team eingetragene Handynummer an und liest den Alarm auf Deutsch vor. Kostet ein paar Cent pro Anruf.</p>
+      </fieldset>
+      <fieldset><legend>Regeln</legend>
+        <label>Sperrzeit zwischen zwei Alarmen (Minuten)<input type="number" min="0" max="120" data-model="f.alCooldown" value="${esc(pick('alCooldown', al.cooldown_min))}"></label>
+        <label class="check-line"><input type="checkbox" data-model-check="f.alChat" ${pick('alChat', al.chat_command) ? 'checked' : ''}> <code>!raid</code> im Team-Chat löst den Alarm aus</label>
+      </fieldset>
+      <div class="row"><button class="primary" type="submit">Speichern</button>${al.discord_set || al.twilio_sid_set || al.twilio_token_set ? '<button type="button" class="danger" data-act="alarm-clear">Discord und Twilio löschen</button>' : ''}</div>
+    </form>
+    <h3>Wer wird alarmiert?</h3>
+    <ul class="callable">${activeMembers().map(m => `<li>${avatar(m, 'xs')} ${esc(m.name)}: ${!m.alarm ? '<span class="muted">will keinen Alarm</span>'
+      : [m.phone && `Anruf ${esc(m.phone)}`, m.telegram && `Telegram ${esc(m.telegram)}`].filter(Boolean).join(', ') || '<span class="muted">nur Push und Discord (Nummer unter Team eintragen)</span>'}</li>`).join('') || '<li class="empty">Noch keine Mitglieder.</li>'}</ul>
+    <div class="row"><button data-act="alarm-test">Test-Alarm an alle Kanäle</button><button data-act="sound-test">Sirene testen</button></div>
+  </section>`;
+}
+function alarmLog(al) {
+  return `<section class="plate"><h2>Letzte Alarme</h2><ol class="alarm-log">${al.last.map(a => `<li><div><b>${a.test ? 'Test' : 'Raid'}</b> ${esc(a.text)} ${ago(a.ts)}</div>
+    <div class="results">${a.results.map(r => `<span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? '✓' : '✗'} ${esc(r.channel)}${r.ok ? '' : `: ${esc(r.error || 'Fehler')}`}</span>`).join('') || '<span class="muted">kein Kanal eingerichtet, nur das Dashboard</span>'}</div></li>`).join('')
+    || '<li class="empty">Noch kein Alarm.</li>'}</ol></section>`;
 }
 
 // ---------- raid calculator ----------
@@ -720,7 +958,7 @@ function openSettings() {
         <label><input type="checkbox" name="g" value="0" ${sel?.includes(0) ? 'checked' : ''}> Killer ohne Gruppe</label></div>
     </fieldset>
     ${notif ? `<fieldset><legend>Desktop-Hinweise bei Toden, Gegnern und Timern</legend><button type="button" data-act="notify-on">${notif}</button></fieldset>` : ''}
-    ${S.meta.auth_required ? '<div><button type="button" data-act="logout">Abmelden</button></div>' : '<p class="hint">Das Clan-Passwort setzt du im Tracker (Port 8787) unter Einstellungen.</p>'}
+    ${S.meta.auth_required ? '<div><button type="button" data-act="logout">Abmelden</button></div>' : `<p class="hint">Das Clan-Passwort setzt du im Tracker (Port ${S.meta.tracker_port || 8787}) unter Einstellungen.</p>`}
     <div class="actions"><button type="button" data-act="dlg-close">Abbrechen</button><button class="primary" type="submit">Speichern</button></div>
   </form>`;
   dlg().showModal();
@@ -872,7 +1110,60 @@ const ACT = {
     el.textContent = p === 'granted' ? 'Sind an' : 'Im Browser blockiert';
   },
   async logout() { await api('POST', '/api/clan/logout', {}); location.reload(); },
+
+  // raid alarm
+  async 'alarm-trigger'() {
+    if (!confirm('Ganzes Team alarmieren und anrufen?')) return;
+    toast(alarmSummary((await api('POST', '/api/clan/alarm/trigger', {})).results), 'alarm');
+  },
+  async 'alarm-test'() {
+    if (!confirm('Test-Alarm an alle Kanäle schicken? Eingetragene Telefone klingeln wirklich.')) return;
+    toast(alarmSummary((await api('POST', '/api/clan/alarm/test', {})).results), 'alarm');
+  },
+  async 'alarm-ack'() { closeAlarm(); await api('POST', '/api/clan/alarm/ack', {}); },
+  'alarm-close'() { closeAlarm(); },
+  'sound-test'() { siren(2); },
+  async 'ntfy-topic'() { ui.f.alNtfy = (await api('POST', '/api/clan/alarm/ntfy-topic', {})).ntfy_url; await refresh('alarm'); },
+  async 'alarm-clear'() {
+    if (!confirm('Discord-Webhook und Twilio-Zugang löschen?')) return;
+    await api('PATCH', '/api/clan/alarm', { discord: '', twilio_sid: '', twilio_token: '' });
+    await refresh('alarm', 'activity');
+  },
+
+  // Rust+
+  'rp-setup'() { ui.rpSetup = !ui.rpSetup; render(); },
+  'rp-manual'() { ui.rpManual = !ui.rpManual; render(); },
+  async 'rp-reconnect'() { await api('POST', '/api/clan/rustplus/reconnect', {}); toast('Verbinde neu …', 'task'); },
+  async 'rp-remove'() {
+    if (!confirm('Rust+ trennen? Die Kopplungsdaten werden gelöscht, die Geräte-Liste bleibt.')) return;
+    await api('DELETE', '/api/clan/rustplus');
+    await refresh('rustplus', 'members', 'activity');
+  },
+  async 'dev-switch'(el) { await api('POST', `/api/clan/devices/${el.dataset.id}/switch`, { value: el.dataset.v === '1' }); await refresh('rustplus', 'activity'); },
+  async 'dev-rename'(el) {
+    const d = S.rustplus.devices.find(x => x.entity_id === Number(el.dataset.id));
+    const name = prompt('Neuer Name für das Gerät', d?.name || '');
+    if (!name?.trim()) return;
+    await api('PATCH', `/api/clan/devices/${el.dataset.id}`, { name });
+    await refresh('rustplus');
+  },
+  async 'dev-del'(el) {
+    if (!confirm('Gerät aus der Liste entfernen? Im Spiel bleibt es gekoppelt.')) return;
+    await api('DELETE', `/api/clan/devices/${el.dataset.id}`);
+    await refresh('rustplus');
+  },
+
+  // Steam stats, alarm contacts
+  async 'steam-poll'() { toast('Frage Steam ab …', 'task'); await api('POST', '/api/clan/steam/poll', {}); await refresh('steam', 'farm', 'activity'); },
+  async 'contacts-clear'(el) {
+    await api('PATCH', `/api/clan/members/${el.dataset.id}`, { phone: '', telegram: '' });
+    delete ui.drafts[`m${el.dataset.id}`];
+    await refresh('members', 'alarm');
+  },
 };
+const alarmSummary = results => (results.length
+  ? results.map(r => `${r.ok ? '✓' : '✗'} ${r.channel}`).join(', ')
+  : 'Kein Kanal eingerichtet: alarmiert wurde nur das Dashboard.');
 
 const SUBMIT = {
   async login() {
@@ -905,8 +1196,10 @@ const SUBMIT = {
   async 'member-save'(f) {
     const id = Number(f.dataset.id), d = ui.drafts[`m${id}`], m = M(id);
     if (d.custom.trim() && !d.tags.includes(d.custom.trim())) d.tags.push(d.custom.trim());
-    const body = { name: d.name, focus: d.focus, tags: d.tags };
+    const body = { name: d.name, focus: d.focus, tags: d.tags, alarm: d.alarm };
     if (d.steam.trim() !== (m.steam_id || '')) body.steam = d.steam.trim();
+    if (d.phone.trim()) body.phone = d.phone.trim(); // empty = keep what is stored
+    if (d.telegram.trim()) body.telegram = d.telegram.trim();
     await api('PATCH', `/api/clan/members/${id}`, body);
     delete ui.drafts[`m${id}`];
     ui.editMember = null;
@@ -948,6 +1241,42 @@ const SUBMIT = {
     ui.wipe = null; ui.openTask = ui.editTask = null; ui.combat = {};
     await load();
   },
+  async 'rp-pairing'() {
+    const r = await api('POST', '/api/clan/rustplus/pairing', { text: ui.f.rpPaste || '', proxy: !!ui.f.rpProxy });
+    ui.f.rpPaste = '';
+    ui.rpSetup = false;
+    toast([r.server && 'Server gekoppelt, verbinde …', r.devices && `${r.devices} Gerät(e) dazu`].filter(Boolean).join(', '), 'task');
+    await refresh('rustplus', 'activity');
+  },
+  async 'rp-manual'() {
+    const f = ui.f;
+    await api('PUT', '/api/clan/rustplus', { ip: f.rpIp, port: Number(f.rpPort), playerId: f.rpPlayer, playerToken: f.rpToken, proxy: !!f.rpProxy });
+    f.rpToken = '';
+    ui.rpSetup = ui.rpManual = false;
+    await refresh('rustplus', 'activity');
+  },
+  async 'chat-send'() {
+    const m = (ui.f.chatMsg || '').trim();
+    if (!m) return;
+    await api('POST', '/api/clan/rustplus/chat', { message: m });
+    ui.f.chatMsg = '';
+    render();
+  },
+  async 'alarm-save'() {
+    const f = ui.f, body = {};
+    if (f.alNtfy !== undefined) body.ntfy_url = f.alNtfy.trim();
+    if (f.alDiscord?.trim()) body.discord = f.alDiscord.trim(); // secrets: empty = keep
+    if (f.alTwSid?.trim()) body.twilio_sid = f.alTwSid.trim();
+    if (f.alTwToken?.trim()) body.twilio_token = f.alTwToken.trim();
+    if (f.alCallmebot !== undefined) body.callmebot = f.alCallmebot;
+    if (f.alTwFrom !== undefined) body.twilio_from = f.alTwFrom.trim();
+    if (f.alCooldown !== undefined) body.cooldown_min = Number(f.alCooldown);
+    if (f.alChat !== undefined) body.chat_command = f.alChat;
+    await api('PATCH', '/api/clan/alarm', body);
+    for (const k of ['alNtfy', 'alDiscord', 'alCallmebot', 'alTwSid', 'alTwToken', 'alTwFrom', 'alCooldown', 'alChat']) delete f[k];
+    toast('Alarm-Einstellungen gespeichert', 'task');
+    await refresh('alarm', 'activity');
+  },
 };
 
 // ---------- delegated events ----------
@@ -969,6 +1298,20 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', e => {
   const el = e.target, path = el.dataset.change;
+  if (el.dataset.modelCheck) return setPath(el.dataset.modelCheck, el.checked);
+  if (el.dataset.draftCheck) {
+    const d = ui.drafts[el.closest('[data-draft-key]')?.dataset.draftKey];
+    if (d) d[el.dataset.draftCheck] = el.checked;
+    return;
+  }
+  if (el.dataset.devRole) {
+    api('PATCH', `/api/clan/devices/${el.dataset.devRole}`, { role: el.value }).then(() => refresh('rustplus')).catch(err => toast(err.message, 'error'));
+    return;
+  }
+  if (path === 'steam-enabled') {
+    api('PATCH', '/api/clan/steam', { enabled: el.checked }).then(() => refresh('steam')).catch(err => toast(err.message, 'error'));
+    return;
+  }
   if (!path) return;
   if (path === 'me') return setMe(Number(el.value) || null, true);
   if (path === 'wipe') {

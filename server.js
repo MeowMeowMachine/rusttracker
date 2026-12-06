@@ -14,6 +14,7 @@ const HOST = process.env.HOST || '127.0.0.1'; // Pi: HOST=0.0.0.0 to reach it fr
 const DIR = process.env.DATA_DIR || __dirname; // DATA_DIR: where tracker.db lives
 const APP_DIR = __dirname;
 const RUST_APPID = '252490';
+const STEAM_API = process.env.STEAM_API || 'https://api.steampowered.com'; // STEAM_API: test override
 
 // ---------- database ----------
 const db = new DatabaseSync(path.join(DIR, 'tracker.db'));
@@ -65,7 +66,7 @@ async function resolveSteamId(input) {
   if (p.id) return p.id;
   const key = getSetting('steam_key');
   if (key) {
-    const j = await fetchJson(`https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/?key=${key}&vanityurl=${encodeURIComponent(p.vanity)}`);
+    const j = await fetchJson(`${STEAM_API}/ISteamUser/ResolveVanityURL/v1/?key=${key}&vanityurl=${encodeURIComponent(p.vanity)}`);
     if (j.response?.success === 1) return j.response.steamid;
   }
   const xml = await fetchText(`https://steamcommunity.com/id/${encodeURIComponent(p.vanity)}/?xml=1`);
@@ -87,7 +88,7 @@ async function steamStatuses(steamIds) {
   if (key) {
     for (let i = 0; i < steamIds.length; i += 100) {
       const ids = steamIds.slice(i, i + 100).join(',');
-      const j = await fetchJson(`https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=${key}&steamids=${ids}`);
+      const j = await fetchJson(`${STEAM_API}/ISteamUser/GetPlayerSummaries/v2/?key=${key}&steamids=${ids}`);
       for (const s of j.response?.players ?? []) {
         // personastate is public even for private profiles; only gameid needs a public profile
         let status;

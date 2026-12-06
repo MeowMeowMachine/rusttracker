@@ -30,7 +30,8 @@ body {
   background: radial-gradient(1100px 380px at 88% -8%, rgba(168, 70, 34, .16), transparent 70%) no-repeat, var(--steel);
 }
 a { color: var(--hqm); }
-code { font: inherit; color: var(--sulfur); background: rgba(0, 0, 0, .3); padding: 0 5px; border-radius: 2px; }
+code { font: .92em/1.3 Consolas, 'Cascadia Mono', 'DejaVu Sans Mono', monospace; color: var(--sulfur); background: rgba(0, 0, 0, .3); padding: 0 5px; border-radius: 2px; } /* typed commands: "!" must not look like "I" */
+[data-until] { white-space: nowrap; }
 .boot { padding: 40px var(--pad); color: var(--ash); }
 .muted { color: var(--ash); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
@@ -370,6 +371,54 @@ dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top
 .toast.k-error { border-left-color: var(--blood); color: var(--blood-text); }
 @keyframes slide { from { transform: translateY(10px); opacity: 0; } }
 
+/* ---------- raid alarm, Rust+ ---------- */
+.ok { color: var(--moss); }
+.bad { color: var(--blood-text); }
+.dot.dead { background: var(--blood); box-shadow: 0 0 0 3px rgba(217, 75, 61, .25); }
+.member.dead { border-left-color: var(--blood); }
+.raid-box .status { margin: 0 0 8px; }
+.raid-box.armed { border-color: rgba(138, 179, 90, .55); }
+.alarm-btn { width: 100%; justify-content: center; margin-top: 12px; padding: 9px 12px; background: #6b1d15; border-color: var(--blood); color: #fff; font-weight: 700; }
+.alarm-btn:hover { background: #8a271c; border-color: #ff6b5e; }
+.alarm-overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgba(110, 14, 8, .9); animation: alarm-pulse .9s ease-in-out infinite alternate; }
+.alarm-overlay.test { background: rgba(58, 50, 14, .9); animation: none; }
+@keyframes alarm-pulse { to { background: rgba(168, 22, 12, .94); } }
+.alarm-box { width: min(560px, 100%); padding: 26px 30px; text-align: center; background: #1f2220; border: 3px solid var(--blood); box-shadow: 0 20px 60px rgba(0, 0, 0, .6); }
+.alarm-overlay.test .alarm-box { border-color: var(--sulfur); }
+.alarm-box h1 { font: 700 48px/1 var(--font-tight); margin: 0 0 14px; color: #ff6b5e; }
+.alarm-overlay.test .alarm-box h1 { color: var(--sulfur); }
+.alarm-box p { font-size: 18px; margin: 6px 0; }
+.alarm-box .row { justify-content: center; margin-top: 18px; }
+.alarm-box button { font-size: 17px; padding: 9px 16px; }
+.toast.k-alarm, .toast.k-alarm-ack { border-left-color: var(--blood); }
+.pairing .steps { margin-bottom: 12px; }
+.pairing form { margin-top: 8px; }
+.pairing .manual { margin-top: 12px; padding: 12px; background: rgba(0, 0, 0, .18); }
+.pairing textarea { font-size: 13px; }
+.devices td { white-space: normal; vertical-align: top; }
+.devices td .row { flex-wrap: nowrap; }
+.chat { list-style: none; margin: 0 0 10px; padding: 0; max-height: 320px; overflow: auto; display: grid; gap: 5px; font-size: 14px; font-weight: 400; }
+.chat b { color: var(--moss); font-weight: 600; } /* team chat names are green in the game too */
+.chat time { color: var(--ash); font-size: 12px; margin-left: 8px; }
+.chat-form { display: flex; gap: 6px; }
+.chat-form input { flex: 1; min-width: 0; }
+.alarm-form { display: grid; gap: 16px; }
+.alarm-form fieldset { display: grid; gap: 6px; }
+.check-line { display: flex; gap: 8px; align-items: center; color: var(--bone); font-size: 14px; }
+.check-line input { flex-shrink: 0; }
+.contacts { display: grid; gap: 8px; }
+.callable { list-style: none; margin: 6px 0 12px; padding: 0; display: grid; gap: 5px; font-size: 14px; }
+.alarm-log { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: 14px; }
+.alarm-log time { color: var(--ash); font-size: 12px; }
+.alarm-log .results { display: flex; flex-wrap: wrap; gap: 3px 12px; margin-top: 3px; font-size: 13px; }
+h3 { font: 600 16px var(--font-tight); margin: 16px 0 6px; }
+.stock { margin-bottom: 14px; }
+.stock h3 { margin-top: 0; }
+.stock .upkeep { margin: 0 0 6px; }
+.src { font-size: 11px; color: var(--hqm); border: 1px solid rgba(106, 166, 220, .5); padding: 0 5px; border-radius: 2px; margin-left: 6px; }
+.col-side table, .steam-table { font-size: 13px; }
+.steam-table td { white-space: normal; }
+
 /* ---------- small screens ---------- */
 @media (max-width: 1100px) {
   .cols { grid-template-columns: minmax(0, 1fr); }
@@ -390,6 +439,15 @@ dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top
   .member .mact { grid-column: 2; }
   .quick form { margin-left: 0; }
   .clan { font-size: 24px; }
+  /* devices: one card per device instead of a table */
+  .devices thead { display: none; }
+  .devices, .devices tbody, .devices tr, .devices td { display: block; width: 100%; }
+  .devices tr { padding: 10px 0; border-bottom: 1px solid var(--seam); }
+  .devices td { padding: 3px 0; border: 0; }
+  .devices td:empty { display: none; }
+  .devices td .row { flex-wrap: wrap; }
+  .alarm-box { padding: 20px 16px; }
+  .alarm-box h1 { font-size: 38px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before { animation: none !important; transition: none !important; }

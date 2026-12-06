@@ -13,6 +13,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { createLogParser, combatSummary } = require('./rustlog');
 const { PHASES, PRIORITIES, CATEGORIES, ROLES, RESOURCES, TEMPLATE } = require('./wipe-plan');
+const { RustPlus, parsePairing } = require('./rustplus');
+const { itemInfo } = require('./rustitems');
+const { sendAlarm } = require('./alarm');
+const { fetchRustStats, farmResource, COMBAT } = require('./steamstats');
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS clan_members (
@@ -43,7 +47,23 @@ CREATE TABLE IF NOT EXISTS clan_activity (id INTEGER PRIMARY KEY, ts INTEGER NOT
 CREATE INDEX IF NOT EXISTS clan_activity_wipe ON clan_activity (wipe_id, id);
 CREATE TABLE IF NOT EXISTS clan_agents (
   member_id INTEGER PRIMARY KEY, last_seen INTEGER, version TEXT, log TEXT, lines INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS clan_devices (
+  entity_id INTEGER PRIMARY KEY, type INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
+  value INTEGER, items TEXT, capacity INTEGER, has_protection INTEGER, protection_expiry INTEGER, error TEXT, updated INTEGER, created INTEGER);
+CREATE TABLE IF NOT EXISTS clan_chat (id INTEGER PRIMARY KEY, ts INTEGER, steam_id TEXT, name TEXT, message TEXT, UNIQUE (ts, steam_id, message));
+CREATE TABLE IF NOT EXISTS clan_alarms (id INTEGER PRIMARY KEY, ts INTEGER, wipe_id INTEGER, source TEXT, text TEXT, test INTEGER NOT NULL DEFAULT 0, results TEXT);
+CREATE TABLE IF NOT EXISTS clan_steam_stats (member_id INTEGER NOT NULL, name TEXT NOT NULL, value REAL NOT NULL, ts INTEGER, PRIMARY KEY (member_id, name));
+CREATE TABLE IF NOT EXISTS clan_steam_wipe (wipe_id INTEGER NOT NULL, member_id INTEGER NOT NULL, name TEXT NOT NULL, value REAL NOT NULL, PRIMARY KEY (wipe_id, member_id, name));
 `;
+// columns added after the first release
+const MIGRATIONS = [
+  'ALTER TABLE clan_members ADD COLUMN phone TEXT', 'ALTER TABLE clan_members ADD COLUMN telegram TEXT',
+  'ALTER TABLE clan_members ADD COLUMN alarm INTEGER NOT NULL DEFAULT 1', "ALTER TABLE clan_farm ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+];
+const DEVICE_NAMES = { 1: 'Smart Switch', 2: 'Smart Alarm', 3: 'Storage Monitor' };
+// "+49 151 1234-5678", "0049…" -> "+4915112345678"; null if it is no international number
+const phoneNum = s => { const p = String(s || '').replace(/[\s()/.-]/g, '').replace(/^00/, '+'); return /^\+[1-9]\d{6,14}$/.test(p) ? p : null; };
+const telegramName = s => { const t = String(s || '').trim(); return /^@[A-Za-z0-9_]{5,32}$/.test(t) ? t : phoneNum(t); };
 
 const PRIO = Object.fromEntries(PRIORITIES.map(p => [p.id, p.name]));
 const CAUSE_DE = { Suicide: 'Selbstmord / F1 kill', Cold: 'Kälte', Heat: 'Hitze', Hunger: 'Hunger', Thirst: 'Durst', Drowned: 'Ertrunken', Fall: 'Sturz', Bleeding: 'Verblutet', Radiation: 'Strahlung', entity: 'Objekt / NPC / Falle' };
@@ -75,6 +95,8 @@ function startClan(ctx) {
   const { db, now, getSetting, setSetting, resolveSteamId, steamStatuses, pollAll, publicDir } = ctx;
   const q = sql => db.prepare(sql);
   db.exec(SCHEMA);
+  for (const sql of MIGRATIONS) try { db.exec(sql); } catch { /* column exists */ }
+  const clanName = () => getSetting('clan_name', 'Unser Clan');
 
   // ---------- auth: optional clan password ----------
   // Browsers log in once and get an HMAC cookie (changing the password logs everyone out);
@@ -330,6 +352,203 @@ function startClan(ctx) {
     } catch (e) { console.error('clan onPoll:', e.message); }
   }
 
+  // ---------- settings stored as JSON; secrets (tokens, webhooks, phone numbers) never go back to the browser ----------
+  const jsonSetting = (k, d) => J(getSetting(k, ''), null) ?? d;
+  const alarmCfg = () => ({ cooldown_min: 5, chat_command: true, ...jsonSetting('clan_alarm', {}) });
+  const rpCfg = () => { const c = jsonSetting('clan_rustplus', null); return c?.ip && c?.port && c?.playerId && c?.playerToken != null ? c : null; };
+
+  // ---------- raid alarm: dashboards (overlay + siren), push, Discord, Telegram call, phone call ----------
+  let lastAlarm = 0;
+  async function raidAlarm({ text, source, test = false, by = null }) {
+    const cfg = alarmCfg(), t = now(), wait = Math.max(0, Number(cfg.cooldown_min) || 0) * 60;
+    const cooling = !test && t - lastAlarm < wait; // a smart alarm fires again and again during a raid: call once
+    const title = test ? 'Test-Alarm' : 'RAID-ALARM';
+    const w = currentWipe();
+    const act = activity('alarm', `🚨 ${title}: ${text}`, by, w.id);
+    emit('alarm', { id: act.id, title, text, test, source, ts: t, by });
+    let results;
+    if (cooling) results = [{ channel: 'alle Kanäle', ok: false, error: `Sperrzeit: Alarm ging schon vor ${dur(t - lastAlarm)} raus` }];
+    else {
+      if (!test) lastAlarm = t;
+      const people = activeMembers().filter(m => m.alarm).map(m => ({ name: m.name, phone: m.phone, telegram: m.telegram }));
+      results = await sendAlarm({ title, text, clan: clanName(), urgent: true, cfg, people });
+      if (!test && RP.connected) RP.client.sendTeamMessage(`[Clan-Dashboard] ${title}: ${text}`).catch(() => {});
+    }
+    q('INSERT INTO clan_alarms (ts, wipe_id, source, text, test, results) VALUES (?,?,?,?,?,?)').run(t, w.id, source, text, test ? 1 : 0, JSON.stringify(results));
+    changed(['alarm', 'activity']); // no toast: the overlay already shows it
+    return results;
+  }
+
+  // ---------- Rust+: one connection with the credentials of the player who paired the server and the devices ----------
+  const RP = { client: null, connected: false, error: '', since: 0, info: null, team: null, handshake: null };
+  const devices = () => q('SELECT * FROM clan_devices ORDER BY type, name COLLATE NOCASE').all();
+  const device = id => q('SELECT * FROM clan_devices WHERE entity_id=?').get(id);
+  function rpStop() { const c = RP.client; RP.client = null; RP.connected = false; c?.close(); }
+  function rpStart() {
+    rpStop();
+    Object.assign(RP, { error: '', info: null, team: null, since: now() });
+    const cfg = rpCfg();
+    if (!cfg) return;
+    const cl = new RustPlus(cfg);
+    RP.client = cl;
+    cl.on('connected', () => { if (RP.client === cl) rpHandshake(cl); });
+    cl.on('disconnected', reason => {
+      if (RP.client !== cl) return;
+      const was = RP.connected;
+      Object.assign(RP, { connected: false, error: reason || '', since: now() });
+      changed(['rustplus', 'members'], was ? activity('rustplus', `🔌 Rust+ getrennt: ${reason || 'Verbindung weg'}, verbinde neu …`) : null);
+    });
+    cl.on('broadcast', b => { if (RP.client === cl) rpBroadcast(b); });
+    cl.on('warn', w => console.error(w));
+    cl.connect();
+  }
+  // the socket is open; connected only once the server accepts the player token (a wrong token is refused per request)
+  function rpHandshake(cl) {
+    if (RP.handshake === cl) return;
+    RP.handshake = cl;
+    rpConnected(cl).catch(e => {
+      if (RP.client !== cl) return;
+      Object.assign(RP, { connected: false, error: e.message, since: now() });
+      changed(['rustplus', 'members']);
+    }).finally(() => { if (RP.handshake === cl) RP.handshake = null; });
+  }
+  async function rpConnected(cl) {
+    const info = await cl.getInfo();
+    if (RP.client !== cl) return;
+    Object.assign(RP, { info, connected: true, error: '', since: now() });
+    RP.team = await cl.getTeamInfo().catch(() => null);
+    for (const c of await cl.getTeamChat().catch(() => [])) storeChat(c);
+    await rpRefreshDevices(null, cl);
+    if (RP.client !== cl) return;
+    checkUpkeep();
+    changed(['rustplus', 'members', 'activity'], activity('rustplus', `🔌 Rust+ verbunden mit ${info?.name || 'dem Server'}`));
+  }
+  function storeChat(c) {
+    if (!c?.message) return false;
+    return !!q('INSERT OR IGNORE INTO clan_chat (ts, steam_id, name, message) VALUES (?,?,?,?)').run(c.time || now(), c.steamId, c.name, c.message).changes;
+  }
+  // asks every paired device once; this also subscribes the connection to its changes
+  async function rpRefreshDevices(types, cl = RP.client) {
+    for (const d of devices()) {
+      if (types && !types.includes(d.type)) continue;
+      if (!cl || RP.client !== cl) return;
+      try { const e = await cl.getEntityInfo(d.entity_id); storeDevice(d.entity_id, e?.payload, e?.type || d.type); }
+      catch (err) { q('UPDATE clan_devices SET error=?, updated=? WHERE entity_id=?').run(err.message, now(), d.entity_id); }
+    }
+  }
+  // fullType: complete info from getEntityInfo; without it a broadcast, which for storage monitors may carry only some parts
+  function storeDevice(id, p, fullType) {
+    const d = device(id);
+    if (!d || !p) return null;
+    const type = fullType || d.type, all = !!fullType;
+    const items = all || p.has.items ? p.items.map(it => ({ ...it, ...itemInfo(it.itemId) })) : null;
+    const prot = all || p.has.protection;
+    // a monitor with upkeep info sits on a TC; an alarm whose type just became known is armed ('off' = disarmed on purpose)
+    const role = d.role || (type === 3 && p.hasProtection ? 'tc' : type === 2 && d.type !== 2 ? 'raid' : '');
+    q('UPDATE clan_devices SET type=?, role=?, value=?, items=?, capacity=?, has_protection=?, protection_expiry=?, error=NULL, updated=? WHERE entity_id=?').run(
+      type, role, all || p.has.value || type !== 3 ? (p.value ? 1 : 0) : d.value,
+      items ? JSON.stringify(items) : d.items, items ? p.capacity : d.capacity,
+      prot ? (p.hasProtection ? 1 : 0) : d.has_protection, prot ? p.protectionExpiry : d.protection_expiry, now(), id);
+    return { before: d, after: device(id) };
+  }
+  function addDevice(id, type, name) {
+    if (!(id > 0 && id < 2 ** 32)) return 0;
+    const t = [1, 2, 3].includes(type) ? type : 0;
+    q(`INSERT INTO clan_devices (entity_id, type, name, role, created) VALUES (?,?,?,?,?)
+       ON CONFLICT(entity_id) DO UPDATE SET type=CASE WHEN excluded.type > 0 THEN excluded.type ELSE clan_devices.type END, name=excluded.name`)
+      .run(id, t, clean(name, 60) || DEVICE_NAMES[t] || 'Gerät', t === 2 ? 'raid' : '', now());
+    return 1;
+  }
+  function rpBroadcast(b) {
+    if (b.entityChanged) {
+      const r = storeDevice(b.entityChanged.entityId, b.entityChanged.payload);
+      if (r) {
+        const { before, after } = r;
+        if (after.type === 2 && after.role === 'raid' && after.value && !before.value)
+          raidAlarm({ text: `${after.name} hat ausgelöst`, source: 'rustplus' }).catch(e => console.error('alarm:', e.message));
+        if (after.type === 3) checkUpkeep();
+        changed(['rustplus']);
+      }
+    }
+    if (b.teamChanged?.teamInfo) { RP.team = b.teamChanged.teamInfo; changed(['rustplus', 'members']); }
+    if (b.teamMessage && storeChat(b.teamMessage)) {
+      const msg = b.teamMessage.message.trim();
+      if (alarmCfg().chat_command && /^!(raid|alarm)\b/i.test(msg))
+        raidAlarm({ text: `${b.teamMessage.name} im Team-Chat: ${msg}`, source: 'chat' }).catch(e => console.error('alarm:', e.message));
+      changed(['rustplus']);
+    }
+  }
+  // TC monitors: warn once when upkeep runs low (2 h) or is gone; push only, no calls
+  const upkeepWarned = new Map();
+  function checkUpkeep() {
+    for (const d of q("SELECT * FROM clan_devices WHERE type=3 AND role='tc' AND has_protection IS NOT NULL").all()) {
+      const left = (d.protection_expiry || 0) - now();
+      const state = !d.has_protection ? 'empty' : left < 2 * 3600 ? 'low' : 'ok';
+      if (state === 'ok' || upkeepWarned.get(d.entity_id) === state) { if (state === 'ok') upkeepWarned.delete(d.entity_id); continue; }
+      upkeepWarned.set(d.entity_id, state);
+      const text = state === 'empty' ? `${d.name}: kein Upkeep mehr, die Base verfällt!` : `${d.name}: Upkeep reicht nur noch ${dur(Math.max(60, left))}`;
+      changed(['activity'], activity('upkeep', `⏳ ${text}`));
+      sendAlarm({ title: 'Upkeep', text, clan: clanName(), urgent: false, cfg: alarmCfg() }).catch(() => {});
+    }
+  }
+  let rpTick = 0;
+  setInterval(async () => {
+    if (RP.client?.connected && !RP.connected) return rpHandshake(RP.client); // socket open, handshake failed: try again every minute
+    if (!RP.connected) return;
+    rpTick++;
+    try {
+      RP.team = await RP.client.getTeamInfo();
+      if (rpTick % 2 === 0) await rpRefreshDevices([3]); // storage monitors every 2 minutes
+      if (rpTick % 5 === 0) RP.info = await RP.client.getInfo();
+      checkUpkeep();
+    } catch (e) { RP.error = e.message; }
+    changed(['rustplus', 'members']);
+  }, 60000).unref();
+
+  // ---------- automatic farm log: Steam stats, every 10 minutes ----------
+  // The first look at a member only sets the starting point; afterwards every increase of a harvest stat becomes a farm entry.
+  const SS = { status: new Map(), running: null, last: 0 };
+  // a poll that is already running is shared: "Jetzt abrufen" then waits for it instead of returning early
+  function steamPoll() {
+    if (!SS.running) SS.running = steamPollOnce().finally(() => { SS.running = null; });
+    return SS.running;
+  }
+  async function steamPollOnce() {
+    const key = getSetting('steam_key');
+    const list = activeMembers().filter(x => x.steam_id);
+    if (!key || !list.length || getSetting('clan_steam_stats', '1') !== '1') return;
+    const w = currentWipe();
+    for (const m of list) {
+      try {
+        const stats = await fetchRustStats(key, m.steam_id);
+        const prev = new Map(q('SELECT name, value FROM clan_steam_stats WHERE member_id=?').all(m.id).map(r => [r.name, r.value]));
+        const gains = [];
+        db.exec('BEGIN');
+        try {
+          for (const [name, value] of Object.entries(stats)) {
+            q('INSERT INTO clan_steam_stats (member_id, name, value, ts) VALUES (?,?,?,?) ON CONFLICT(member_id, name) DO UPDATE SET value=excluded.value, ts=excluded.ts').run(m.id, name, value, now());
+            const before = prev.get(name);
+            if (before === undefined || !(value > before)) continue;
+            const d = value - before;
+            q('INSERT INTO clan_steam_wipe (wipe_id, member_id, name, value) VALUES (?,?,?,?) ON CONFLICT(wipe_id, member_id, name) DO UPDATE SET value = value + excluded.value').run(w.id, m.id, name, d);
+            const r = farmResource(name);
+            if (r && d >= 1) {
+              q("INSERT INTO clan_farm (wipe_id, member_id, ts, resource, amount, note, source) VALUES (?,?,?,?,?,'Steam','steam')").run(w.id, m.id, now(), r, Math.round(d));
+              gains.push([r, Math.round(d)]);
+            }
+          }
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); throw e; }
+        SS.status.set(m.id, { ts: now(), ok: true, first: prev.size === 0 });
+        if (gains.length) activity('farm-steam', `⛏️ ${m.name} (Steam): ${gains.map(([r, d]) => `+${num(d)} ${RESOURCES.find(x => x.id === r)?.name || r}`).join(', ')}`, m.id, w.id);
+      } catch (e) { SS.status.set(m.id, { ts: now(), ok: false, error: e.message }); }
+    }
+    SS.last = now();
+    changed(['farm', 'steam', 'activity']);
+  }
+  setInterval(() => steamPoll().catch(e => console.error('steam stats:', e.message)), 10 * 60000).unref();
+  setTimeout(() => steamPoll().catch(() => {}), 30000).unref();
+
   // ---------- state for the dashboard (sections can be fetched one by one) ----------
   function state(wipeId, only) {
     const cur = currentWipe();
@@ -342,25 +561,56 @@ function startClan(ctx) {
       phases: PHASES, priorities: PRIORITIES, categories: CATEGORIES, roles: ROLES, resources: RESOURCES,
       groups: q('SELECT id, name FROM groups ORDER BY name COLLATE NOCASE').all(),
       enemy_groups: J(getSetting('clan_enemy_groups', 'null'), null), clan_group_id: Number(getSetting('clan_group_id')) || null,
-      auth_required: !!password(), presence: presence(), agent_active: AGENT_ACTIVE,
+      auth_required: !!password(), presence: presence(), agent_active: AGENT_ACTIVE, tracker_port: Number(ctx.trackerPort) || 8787,
     };
     if (want('members')) out.members = q(`SELECT m.*, a.last_seen AS agent_seen, a.version AS agent_version, a.deaths AS agent_deaths,
         (SELECT last_status FROM players p WHERE p.steam_id = m.steam_id LIMIT 1) AS status,
         (SELECT last_change FROM players p WHERE p.steam_id = m.steam_id LIMIT 1) AS status_since,
         (SELECT avatar FROM players p WHERE p.steam_id = m.steam_id LIMIT 1) AS tracker_avatar
       FROM clan_members m LEFT JOIN clan_agents a ON a.member_id = m.id ORDER BY m.active DESC, m.name COLLATE NOCASE`).all()
-      .map(({ tracker_avatar, ...m }) => ({ ...m, tags: J(m.tags, []), avatar: m.avatar || tracker_avatar || null }));
+      .map(({ tracker_avatar, phone, telegram, ...m }) => {
+        const g = m.steam_id ? RP.team?.members?.find(x => x.steamId === m.steam_id) : null; // in-game status from Rust+
+        return {
+          ...m, tags: J(m.tags, []), avatar: m.avatar || tracker_avatar || null,
+          phone: phone ? `${phone.slice(0, 3)} … ${phone.slice(-2)}` : null, telegram: telegram ? `${telegram.slice(0, 3)}…` : null,
+          ingame: g ? { online: g.isOnline, alive: g.isAlive, since: g.isAlive ? g.spawnTime : g.deathTime } : null,
+        };
+      });
     if (want('tasks')) out.tasks = tasks(wipe.id);
     if (want('deaths')) out.deaths = q(`SELECT d.id, d.member_id, d.ts, d.cause, d.killer, d.killer_steam, d.server, d.weapon, d.area, d.distance,
         d.hits, d.killer_pid, d.source, d.note, d.combat IS NOT NULL AS has_combat,
         (SELECT p.id FROM players p WHERE p.steam_id = d.killer_steam LIMIT 1) AS killer_player,
         (SELECT p.last_status FROM players p WHERE p.steam_id = d.killer_steam LIMIT 1) AS killer_status
       FROM clan_deaths d WHERE d.wipe_id=? ORDER BY d.ts DESC LIMIT 2000`).all(wipe.id);
-    if (want('farm')) out.farm = q('SELECT id, ts, member_id, resource, amount, note FROM clan_farm WHERE wipe_id=? ORDER BY ts DESC, id DESC LIMIT 5000')
-      .all(wipe.id).map(f => [f.id, f.ts, f.member_id, f.resource, f.amount, f.note]);
+    if (want('farm')) out.farm = q('SELECT id, ts, member_id, resource, amount, note, source FROM clan_farm WHERE wipe_id=? ORDER BY ts DESC, id DESC LIMIT 5000')
+      .all(wipe.id).map(f => [f.id, f.ts, f.member_id, f.resource, f.amount, f.note, f.source]);
     if (want('timers')) out.timers = q('SELECT * FROM clan_timers WHERE wipe_id=? AND ends > ? ORDER BY ends').all(wipe.id, now() - 6 * 3600);
     if (want('activity')) out.activity = q('SELECT * FROM clan_activity WHERE wipe_id=? ORDER BY id DESC LIMIT 120').all(wipe.id);
     if (want('enemies')) out.enemies = enemies();
+    if (want('rustplus')) {
+      const c = rpCfg();
+      out.rustplus = {
+        configured: !!c, connected: RP.connected, error: RP.error, since: RP.since, info: RP.info,
+        server: c ? { ip: c.ip, port: c.port, proxy: !!c.proxy, player: activeMembers().find(m => m.steam_id === c.playerId)?.name || c.playerId } : null,
+        team: RP.team?.members || [],
+        devices: devices().map(d => ({ ...d, items: J(d.items, []) })),
+        chat: q('SELECT * FROM clan_chat ORDER BY ts DESC, id DESC LIMIT 40').all(),
+      };
+    }
+    if (want('alarm')) {
+      const c = alarmCfg();
+      out.alarm = {
+        ntfy_url: c.ntfy_url || '', ntfy_token_set: !!c.ntfy_token, discord_set: !!c.discord, callmebot: !!c.callmebot,
+        twilio_set: !!(c.twilio_sid && c.twilio_token && c.twilio_from), twilio_sid_set: !!c.twilio_sid, twilio_token_set: !!c.twilio_token,
+        twilio_from: c.twilio_from || '', cooldown_min: Number(c.cooldown_min) || 0, chat_command: c.chat_command !== false,
+        last: q('SELECT * FROM clan_alarms ORDER BY id DESC LIMIT 15').all().map(a => ({ ...a, results: J(a.results, []) })),
+      };
+    }
+    if (want('steam')) out.steam = {
+      key_set: !!getSetting('steam_key'), enabled: getSetting('clan_steam_stats', '1') === '1', last: SS.last, running: !!SS.running,
+      status: [...SS.status].map(([member_id, s]) => ({ member_id, ...s })),
+      wipe: q('SELECT member_id, name, value FROM clan_steam_wipe WHERE wipe_id=?').all(wipe.id).filter(r => COMBAT[r.name] || farmResource(r.name)),
+    };
     return out;
   }
 
@@ -427,8 +677,20 @@ function startClan(ctx) {
       }
       const tags = body.tags !== undefined ? cleanTags(body.tags) : J(m.tags, []);
       const focus = body.focus !== undefined ? clean(body.focus, 200) : m.focus;
-      q('UPDATE clan_members SET name=?, steam_id=?, avatar=?, tags=?, focus=? WHERE id=?').run(name, steam, avatar, JSON.stringify(tags), focus, id);
-      if (steam && steam !== m.steam_id) linkTracker(member(id));
+      // alarm contacts: "" removes, undefined keeps
+      const phone = body.phone === undefined ? m.phone : body.phone ? phoneNum(body.phone) : null;
+      if (body.phone && !phone) throw new Error('Handynummer bitte international, z. B. +4915112345678');
+      const telegram = body.telegram === undefined ? m.telegram : body.telegram ? telegramName(body.telegram) : null;
+      if (body.telegram && !telegram) throw new Error('Telegram als @benutzername (mindestens 5 Zeichen) oder als Nummer mit +49…');
+      const alarm = body.alarm === undefined ? m.alarm : body.alarm ? 1 : 0;
+      q('UPDATE clan_members SET name=?, steam_id=?, avatar=?, tags=?, focus=?, phone=?, telegram=?, alarm=? WHERE id=?')
+        .run(name, steam, avatar, JSON.stringify(tags), focus, phone, telegram, alarm, id);
+      if (steam !== m.steam_id) {
+        // Steam stats belong to the old account: start a new baseline, or the difference would count as farmed
+        q('DELETE FROM clan_steam_stats WHERE member_id=?').run(id);
+        SS.status.delete(Number(id));
+        if (steam) linkTracker(member(id));
+      }
       const what = body.tags !== undefined ? `Rollen: ${tags.join(', ') || 'keine'}` : body.focus !== undefined ? `Fokus: ${focus || '–'}` : 'Profil bearbeitet';
       changed(['members', 'activity'], activity('member', `🏷️ ${name} – ${what}`, actor));
       return { ok: true };
@@ -599,6 +861,124 @@ function startClan(ctx) {
       return { ok: true };
     },
 
+    // Rust+: server credentials and devices come from pairing notifications (pasted) or are typed in
+    'PUT /rustplus': ({ body, actor }) => {
+      const ip = clean(body.ip, 100), port = Number(body.port), playerId = String(body.playerId ?? '').trim(), token = String(body.playerToken ?? '').trim();
+      if (!/^[\w.-]+$/.test(ip)) throw new Error('IP oder Hostname des Rust-Servers fehlt');
+      if (!(Number.isInteger(port) && port > 0 && port < 65536)) throw new Error('App-Port fehlt (steht in der Pairing-Meldung als port)');
+      if (!/^\d{17}$/.test(playerId)) throw new Error('SteamID64 (playerId) fehlt');
+      if (!/^-?\d+$/.test(token)) throw new Error('Player-Token fehlt (Zahl aus der Pairing-Meldung)');
+      setSetting('clan_rustplus', JSON.stringify({ ip, port, playerId, playerToken: token, proxy: !!body.proxy }));
+      rpStart();
+      changed(['rustplus', 'activity'], activity('rustplus', `🔌 ${nameOf(actor)} hat Rust+ eingerichtet`, actor));
+      return { ok: true };
+    },
+    'POST /rustplus/pairing': ({ body, actor }) => {
+      const p = parsePairing(body.text);
+      if (!p.server && !p.entities.length) throw new Error('Keine Pairing-Daten gefunden: den ganzen Text aus der Konsole einfügen (mit ip, port, playerId, playerToken bzw. entityId).');
+      if (p.server) setSetting('clan_rustplus', JSON.stringify({ ...p.server, proxy: !!(body.proxy ?? rpCfg()?.proxy) }));
+      let added = 0;
+      for (const e of p.entities) added += addDevice(e.entityId, e.entityType, e.entityName);
+      if (p.server) rpStart();
+      else if (added && RP.connected) rpRefreshDevices().then(() => changed(['rustplus'])).catch(() => {});
+      const parts = [p.server && `Server ${p.server.name || p.server.ip} gekoppelt`, added && `${added} Gerät(e) dazu`].filter(Boolean);
+      changed(['rustplus', 'activity'], activity('rustplus', `🔌 ${nameOf(actor)}: Rust+ ${parts.join(', ')}`, actor));
+      return { server: !!p.server, devices: added };
+    },
+    'DELETE /rustplus': ({ actor }) => {
+      setSetting('clan_rustplus', '');
+      rpStart(); // stops and stays off without credentials
+      changed(['rustplus', 'members', 'activity'], activity('rustplus', `🔌 ${nameOf(actor)} hat Rust+ getrennt`, actor));
+      return { ok: true };
+    },
+    'POST /rustplus/reconnect': () => { rpStart(); changed(['rustplus']); return { ok: true }; },
+    'POST /rustplus/chat': async ({ body, actor }) => {
+      const msg = clean(body.message, 200);
+      if (!msg) throw new Error('Nachricht fehlt');
+      if (!RP.connected) throw new Error('Rust+ ist nicht verbunden');
+      await RP.client.sendTeamMessage(actor ? `${nameOf(actor)}: ${msg}` : msg);
+      return { ok: true };
+    },
+    'POST /devices': ({ body }) => {
+      if (!addDevice(Number(body.entity_id), Number(body.type), body.name)) throw new Error('Entity-ID fehlt (Zahl aus der Pairing-Meldung des Geräts)');
+      if (RP.connected) rpRefreshDevices().then(() => changed(['rustplus'])).catch(() => {});
+      changed(['rustplus']);
+      return { ok: true };
+    },
+    'PATCH /devices/:id': ({ body, params: [id] }) => {
+      const d = device(id);
+      if (!d) throw httpError(404, 'Gerät nicht gefunden');
+      const role = ['raid', 'off', 'tc', 'box', ''].includes(body.role) ? body.role : d.role;
+      q('UPDATE clan_devices SET name=?, role=? WHERE entity_id=?').run(clean(body.name ?? d.name, 60) || d.name, role, id);
+      changed(['rustplus']);
+      return { ok: true };
+    },
+    'DELETE /devices/:id': ({ params: [id] }) => {
+      q('DELETE FROM clan_devices WHERE entity_id=?').run(id);
+      changed(['rustplus']);
+      return { ok: true };
+    },
+    'POST /devices/:id/switch': async ({ body, actor, params: [id] }) => {
+      const d = device(id);
+      if (!d || d.type !== 1) throw httpError(404, 'Smart Switch nicht gefunden');
+      if (!RP.connected) throw new Error('Rust+ ist nicht verbunden');
+      await RP.client.setEntityValue(id, !!body.value);
+      q('UPDATE clan_devices SET value=? WHERE entity_id=?').run(body.value ? 1 : 0, id);
+      changed(['rustplus', 'activity'], activity('device', `💡 ${nameOf(actor)} hat ${d.name} ${body.value ? 'eingeschaltet' : 'ausgeschaltet'}`, actor));
+      return { ok: true };
+    },
+
+    // raid alarm: channels, test, manual alarm, "I'm on it"
+    'PATCH /alarm': ({ body, actor }) => {
+      const c = alarmCfg();
+      const set = (k, v) => { if (v) c[k] = v; else delete c[k]; };
+      const url = (v, what) => { const u = clean(v, 400); if (u && !/^https?:\/\/[^\s/]+\/\S+$/.test(u)) throw new Error(`${what}: vollständige Adresse mit https://…`); return u; };
+      if (body.ntfy_url !== undefined) set('ntfy_url', url(body.ntfy_url, 'ntfy'));
+      if (body.ntfy_token !== undefined) set('ntfy_token', clean(body.ntfy_token, 200));
+      if (body.discord !== undefined) set('discord', url(body.discord, 'Discord-Webhook'));
+      if (body.callmebot !== undefined) c.callmebot = !!body.callmebot;
+      if (body.twilio_sid !== undefined) set('twilio_sid', clean(body.twilio_sid, 64));
+      if (body.twilio_token !== undefined) set('twilio_token', clean(body.twilio_token, 128));
+      if (body.twilio_from !== undefined) {
+        if (body.twilio_from && !phoneNum(body.twilio_from)) throw new Error('Twilio-Nummer international, z. B. +4930123456');
+        set('twilio_from', phoneNum(body.twilio_from));
+      }
+      if (body.cooldown_min !== undefined) c.cooldown_min = Math.min(120, Math.max(0, Math.round(Number(body.cooldown_min)) || 0));
+      if (body.chat_command !== undefined) c.chat_command = !!body.chat_command;
+      setSetting('clan_alarm', JSON.stringify(c));
+      changed(['alarm', 'activity'], activity('settings', `🚨 ${nameOf(actor)} hat die Alarm-Einstellungen geändert`, actor));
+      return { ok: true };
+    },
+    'POST /alarm/ntfy-topic': () => {
+      const slug = clanName().toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 20) || 'clan';
+      const c = alarmCfg();
+      c.ntfy_url = `https://ntfy.sh/${slug}-raid-${crypto.randomBytes(5).toString('hex')}`; // hard to guess: ntfy.sh topics are public by name
+      setSetting('clan_alarm', JSON.stringify(c));
+      changed(['alarm']);
+      return { ntfy_url: c.ntfy_url };
+    },
+    'POST /alarm/test': async ({ actor }) => ({ results: await raidAlarm({ text: `ausgelöst von ${nameOf(actor)} im Dashboard`, source: 'test', test: true, by: actor }) }),
+    'POST /alarm/trigger': async ({ body, actor }) => {
+      const note = clean(body.text, 120);
+      return { results: await raidAlarm({ text: `${nameOf(actor)} meldet einen Raid${note ? `: ${note}` : ''}`, source: 'dashboard', by: actor }) };
+    },
+    'POST /alarm/ack': ({ actor }) => {
+      changed(['activity'], activity('alarm-ack', `🛡️ ${nameOf(actor)} kümmert sich um den Raid`, actor));
+      return { ok: true };
+    },
+
+    // automatic farm log from Steam stats
+    'POST /steam/poll': async () => {
+      if (!getSetting('steam_key')) throw new Error('Im Tracker ist kein Steam-API-Key eingetragen (Einstellungen)');
+      await steamPoll();
+      return { ok: true };
+    },
+    'PATCH /steam': ({ body }) => {
+      if (body.enabled !== undefined) setSetting('clan_steam_stats', body.enabled ? '1' : '0');
+      changed(['steam']);
+      return { ok: true };
+    },
+
     // personal agent download: settings baked in as base64 JSON, so no quoting can break the script
     'GET /agent.ps1': ({ url, req, res }) => {
       const m = member(Number(url.searchParams.get('member')));
@@ -681,6 +1061,7 @@ function startClan(ctx) {
 
   currentWipe(); // first start: create the first wipe from the template
   setInterval(() => { try { mirrorLocal(); } catch (e) { console.error('clan mirror:', e.message); } }, 15000).unref();
+  rpStart(); // Rust+, if paired
 
   const PORT = Number(process.env.CLAN_PORT ?? 8790); // CLAN_PORT=0: no own port, only /clan.html on the tracker port
   const HOST = process.env.CLAN_HOST || ctx.host || '0.0.0.0';
@@ -690,7 +1071,7 @@ function startClan(ctx) {
     server.on('error', e => console.error(`Clan-Dashboard: Port ${PORT} geht nicht (${e.code || e.message}). Anderen Port mit CLAN_PORT setzen.`));
     server.listen(PORT, HOST, () => console.log(`Clan-Dashboard läuft auf http://${HOST}:${PORT}`));
   }
-  return { handleApi, onPoll, port: server ? PORT : null, host: HOST, close: () => server?.close() };
+  return { handleApi, onPoll, port: server ? PORT : null, host: HOST, close: () => { rpStop(); server?.close(); } };
 }
 
 module.exports = { startClan };
