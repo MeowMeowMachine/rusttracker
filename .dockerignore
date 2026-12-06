@@ -1,0 +1,5 @@
+tracker.db*
+tracker.log
+*.ps1
+*.vbs
+*.cmd

@@ -1,0 +1,5 @@
+# local data: tracked players, history, Steam key and GitHub token live in the DB
+tracker.db
+tracker.db-*
+tracker.log
+node_modules/

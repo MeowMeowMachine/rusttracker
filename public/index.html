@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Player Tracker</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f141b; --panel:#171e28; --line:#253041; --text:#dbe3ee; --muted:#8392a6; --accent:#4ea1ff;
+          --on:#2ecc71; --game:#f1c40f; --off:#e74c3c; --unk:#5b6677; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.4 system-ui, Segoe UI, sans-serif; background:var(--bg); color:var(--text); display:flex; height:100vh; }
+  aside { width:290px; background:var(--panel); border-right:1px solid var(--line); overflow-y:auto; padding:12px; flex-shrink:0; }
+  main { flex:1; overflow-y:auto; padding:20px 28px; }
+  h1 { font-size:18px; margin:0 0 4px; } h2 { font-size:15px; margin:22px 0 8px; } h3 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:18px 0 6px; display:flex; justify-content:space-between; align-items:center; }
+  button, select, input { font:inherit; color:var(--text); background:#0f141b; border:1px solid var(--line); border-radius:6px; padding:5px 9px; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button.small { padding:1px 7px; font-size:12px; } button.danger:hover { border-color:var(--off); color:var(--off); }
+  .item { display:flex; align-items:center; gap:8px; padding:5px 7px; border-radius:6px; cursor:pointer; }
+  .item:hover { background:#1f2835; } .item.sel { background:#22324a; }
+  .item[draggable] { cursor:grab; } .item.drop { outline:2px dashed var(--accent); background:#1f2835; }
+  .item .sub { color:var(--muted); font-size:12px; margin-left:auto; white-space:nowrap; }
+  .dot { width:9px; height:9px; border-radius:50%; flex-shrink:0; background:var(--unk); display:inline-block; }
+  /* player: green = playing Rust, yellow = online but not in Rust */
+  .dot.online { background:var(--game); } .dot.ingame { background:var(--on); }
+  /* group: green = some online, yellow = at least half online */
+  .dot.gsome { background:var(--on); } .dot.ghalf { background:var(--game); } .dot.offline { background:var(--off); } .dot.invisible { background:#a66bff; } .dot.private { background:#555; border:1px dashed #999; }
+  .dot.up { background:var(--on); } .dot.down { background:var(--off); }
+  .muted { color:var(--muted); } .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-top:14px; }
+  .heat { border-collapse:separate; border-spacing:3px; font-size:10px; }
+  .heat td { width:24px; height:22px; border-radius:5px; text-align:center; color:rgba(255,255,255,.85); font-variant-numeric:tabular-nums; transition:transform .1s; }
+  .heat td:hover { transform:scale(1.25); position:relative; z-index:1; box-shadow:0 2px 8px rgba(0,0,0,.5); }
+  .heat td.weak { outline:1px dashed #4a5a72; outline-offset:-1px; }
+  .heat td.none { background:#161c25; }
+  .heat th { font-weight:normal; color:var(--muted); padding:0 4px; text-align:right; white-space:nowrap; }
+  .heat thead th { text-align:center; padding:0; }
+  .daily td { width:22px; height:14px; font-size:0; }
+  .legend { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); margin-top:8px; }
+  .legend span.sw { width:16px; height:12px; border-radius:2px; display:inline-block; }
+  table.list { border-collapse:collapse; width:100%; } table.list td, table.list th { padding:5px 8px; border-bottom:1px solid var(--line); text-align:left; }
+  table.list th { color:var(--muted); font-weight:normal; font-size:12px; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:14px; } .stats ol { margin:4px 0; padding-left:20px; }
+  dialog { max-height:90vh; overflow:auto; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; min-width:380px; }
+  dialog::backdrop { background:rgba(0,0,0,.55); }
+  dialog label { display:block; margin:10px 0 3px; color:var(--muted); font-size:12px; } dialog input, dialog select { width:100%; }
+  dialog .hint { font-size:11px; color:var(--muted); margin-top:3px; }
+  .err { color:var(--off); white-space:pre-wrap; font-size:12px; }
+  img.av { width:48px; height:48px; border-radius:6px; }
+  a { color:var(--accent); }
+  /* group members hang under their group, joined by thin tree lines */
+  .tree { margin:0 0 4px 11px; }
+  .tree .item { position:relative; padding-left:20px; font-size:13px; }
+  .tree .item::before { content:""; position:absolute; left:2px; top:-2px; bottom:-2px; border-left:1px solid #33435a; }
+  .tree .item::after { content:""; position:absolute; left:2px; top:50%; width:11px; border-top:1px solid #33435a; }
+  .tree .item:last-child::before { bottom:50%; border-bottom:1px solid #33435a; border-bottom-left-radius:7px; width:11px; }
+  .tree .item:last-child::after { display:none; }
+  .ago { color:#ff7b72; font-size:11px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Player Tracker</h1>
+  <div class="muted" id="pollInfo" style="font-size:12px"></div>
+  <div class="row" style="margin-top:8px">
+    <button onclick="pollNow()">Jetzt abfragen</button>
+    <button onclick="openSettings()">Einstellungen</button>
+  </div>
+  <div class="err" id="pollErr"></div>
+
+  <h3>Gruppen <button class="small" onclick="openDlg('dlgGroup')">+</button></h3>
+  <div id="groupList"></div>
+  <h3>Spieler <button class="small" onclick="openPlayerDlg()">+</button></h3>
+  <div id="playerList"></div>
+  <h3>Server <button class="small" onclick="openDlg('dlgServer')">+</button></h3>
+  <div id="serverList"></div>
+  <h3>Rust</h3>
+  <div class="item" id="deathsItem" onclick="select('deaths', 0)"><span class="dot offline"></span>Meine Tode</div>
+</aside>
+
+<main id="main"><p class="muted">Links einen Spieler, eine Gruppe oder einen Server anlegen bzw. auswählen.</p></main>
+
+<dialog id="dlgPlayer"><form onsubmit="return submitPlayer(event)">
+  <h2 style="margin-top:0">Spieler hinzufügen</h2>
+  <label>Steam-Profil (Link, SteamID64 oder Vanity-Name) – oder leer lassen und unten Ingame-Name + Server angeben</label>
+  <input name="steam" placeholder="https://steamcommunity.com/id/name">
+  <label>Gruppe</label>
+  <select name="group_id"></select>
+  <label>Server für Namensabgleich (optional)</label>
+  <select name="server_id"></select>
+  <label>Ingame-Name falls anders als Steam-Name (optional)</label>
+  <input name="alias">
+  <div class="err"></div>
+  <div class="row" style="margin-top:14px"><button type="submit">Hinzufügen</button><button type="button" onclick="this.closest('dialog').close()">Abbrechen</button></div>
+</form></dialog>
+
+<dialog id="dlgServer"><form onsubmit="return submitServer(event)">
+  <h2 style="margin-top:0">Server hinzufügen</h2>
+  <label>Name (optional, wird sonst vom Server geholt)</label>
+  <input name="name">
+  <label>Connect-Adresse (wie in der Rust-Konsole)</label>
+  <input name="connect" placeholder="connect long.eueast.rustoria.co:28010">
+  <div class="hint">Query-Port wird automatisch gesucht (kann ein paar Sekunden dauern).</div>
+  <label>Query-Port (optional, nur falls Suche fehlschlägt)</label>
+  <input name="query" type="number" placeholder="z.B. 28015">
+  <div class="err"></div>
+  <div class="row" style="margin-top:14px"><button type="submit">Hinzufügen</button><button type="button" onclick="this.closest('dialog').close()">Abbrechen</button></div>
+</form></dialog>
+
+<dialog id="dlgGroup"><form onsubmit="return submitGroup(event)">
+  <h2 style="margin-top:0">Gruppe anlegen</h2>
+  <label>Name</label><input name="name" required>
+  <div class="err"></div>
+  <div class="row" style="margin-top:14px"><button type="submit">Anlegen</button><button type="button" onclick="this.closest('dialog').close()">Abbrechen</button></div>
+</form></dialog>
+
+<dialog id="dlgSettings"><form onsubmit="return submitSettings(event)">
+  <h2 style="margin-top:0">Einstellungen</h2>
+  <label>Steam Web API Key <span id="steamSet"></span></label>
+  <input name="steam_key" placeholder="leer lassen = nicht ändern" autocomplete="off">
+  <div class="hint">Kostenlos unter steamcommunity.com/dev/apikey. Ohne Key wird das öffentliche Profil-XML genutzt (langsamer).</div>
+  <label>Rust-Logdatei (für „Meine Tode“)</label>
+  <input name="rust_log" placeholder="…/steamapps/common/Rust/output_log.txt">
+  <label>Abfrage-Intervall (Minuten)</label>
+  <input name="interval_min" type="number" min="1">
+
+  <h3 style="margin-top:22px">GitHub-Sync</h3>
+  <label>GitHub-Login (Personal Access Token) <span id="ghUser"></span></label>
+  <input name="gh_token" placeholder="leer lassen = nicht ändern" autocomplete="off">
+  <div class="hint">github.com/settings/personal-access-tokens → Fine-grained token, nur dieses Repo, Recht „Contents: Read and write“.</div>
+  <label>Repo (besitzer/name oder Link, am besten privat)</label>
+  <input name="gh_repo" placeholder="deinname/tracker-daten">
+  <label>Datei im Repo</label>
+  <input name="gh_path">
+  <label>Sync-Intervall (Minuten)</label>
+  <input name="sync_interval_min" type="number" min="1">
+  <label><input type="checkbox" name="sync_enabled" style="width:auto"> Automatisch synchronisieren</label>
+  <div class="hint" style="margin-top:8px">Vom Repo übernehmen:</div>
+  <label><input type="checkbox" name="sync_players" style="width:auto"> neue Spieler</label>
+  <label><input type="checkbox" name="sync_servers" style="width:auto"> neue Server</label>
+  <label><input type="checkbox" name="sync_groups" style="width:auto"> neue Gruppen + Gruppen-Zuordnung</label>
+  <label><input type="checkbox" name="sync_history" style="width:auto"> Verlauf (Messungen + Log)</label>
+  <div class="row" style="margin-top:8px"><button type="button" onclick="syncNowUi(this)">Jetzt synchronisieren</button><span class="muted" id="syncInfo" style="font-size:12px"></span></div>
+  <h3>Benachrichtigungen</h3>
+  <div class="row"><button type="button" onclick="api('POST','/api/notify-test')">Test-Benachrichtigung senden</button><span class="hint">Beim Spieler „🔔 Notify“ anhaken: Meldung, wenn er online geht oder nicht mehr online ist.</span></div>
+  <div class="err"></div>
+  <div class="row" style="margin-top:14px"><button type="submit">Speichern</button><button type="button" onclick="this.closest('dialog').close()">Abbrechen</button></div>
+</form></dialog>
+
+<script>
+const DAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+const STATUS_DE = { online: 'online, aber kein Rust', ingame: 'in Rust / auf Server', invisible: 'unsichtbar (Steam offline, aber auf Server)', offline: 'nicht online gesehen', private: 'keine Info (Profil privat)', unknown: 'unbekannt', up: 'erreichbar', down: 'nicht erreichbar' };
+let S = { players: [], servers: [], groups: [], members: [], settings: {}, poll: {} };
+let sel = null; // {kind, id}
+let range = 30, groupMode = 'avg';
+
+const $ = (q, el = document) => el.querySelector(q);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtTime = ts => ts ? new Date(ts * 1000).toLocaleString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '–';
+const known = st => st !== 'unknown' && st !== 'private'; // private: Steam hides the status
+const isOn = st => st === 'online' || st === 'ingame' || st === 'invisible';
+// group dot: red = nobody online, green = some, yellow = at least half online
+const groupDot = (on, size) => !on ? 'offline' : on * 2 >= size ? 'ghalf' : 'gsome';
+const pad = n => String(n).padStart(2, '0');
+const dot = st => `<span class="dot ${esc(st || '')}"></span>`;
+
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function load() {
+  S = await api('GET', '/api/state');
+  renderSidebar();
+}
+
+const groupMembers = gid => S.members.filter(m => m.group_id === gid).map(m => S.players.find(x => x.id === m.player_id)).filter(Boolean);
+// "vor 20 s" timers; updated every second by the loop at the end
+const agoText = ts => { const s = Math.max(0, Math.floor(Date.now() / 1000 - ts)); return s < 60 ? `vor ${s} s` : s < 3600 ? `vor ${Math.floor(s / 60)} min` : s < 86400 ? `vor ${Math.floor(s / 3600)} h` : `vor ${Math.floor(s / 86400)} T`; };
+const ago = ts => ts ? `<span class="ago" data-ts="${ts}" title="zuletzt von hier getötet: ${fmtTime(ts)}">☠ ${agoText(ts)}</span>` : '';
+const groupKilled = gid => Math.max(0, ...groupMembers(gid).map(p => p.last_killed || 0));
+const playerItem = x => `<div class="item ${isSel('player', x.id)}" draggable="true" ondragstart="event.dataTransfer.setData('text/player', '${x.id}')" onclick="event.stopPropagation();select('player',${x.id})" title="${esc(x.last_detail)}">${dot(x.last_status)}${esc(x.name)}${x.notify ? ' <span title="Benachrichtigung an">🔔</span>' : ''}<span class="sub">${ago(x.last_killed) || esc(STATUS_DE[x.last_status] || '')}</span></div>`;
+// players with notify on come first, then the ones who killed me most recently
+const byNotify = (a, b) => (b.notify || 0) - (a.notify || 0) || (b.last_killed || 0) - (a.last_killed || 0);
+const isSel = (k, id) => sel && sel.kind === k && sel.id === id ? 'sel' : '';
+
+function renderSidebar() {
+  const p = S.poll;
+  $('#pollInfo').textContent = (p.polling ? 'Frage gerade ab… ' : '') + 'Letzte Abfrage: ' + fmtTime(p.lastPoll) + ` · alle ${S.settings.interval_min} min`;
+  $('#pollErr').textContent = [...(p.errors || []), ...(S.sync?.ok === false ? [`GitHub-Sync: ${S.sync.message}`] : [])].join('\n');
+
+  // group I died to most recently comes first
+  $('#groupList').innerHTML = [...S.groups].sort((a, b) => groupKilled(b.id) - groupKilled(a.id) || a.name.localeCompare(b.name)).map(g => {
+    const mem = groupMembers(g.id);
+    const on = mem.filter(x => isOn(x.last_status)).length;
+    return `<div class="item ${isSel('group', g.id)}" onclick="select('group',${g.id})" ondragover="dragOver(event)" ondragleave="this.classList.remove('drop')" ondrop="dropOnGroup(event,${g.id})">${dot(groupDot(on, mem.length))}${esc(g.name)}<span class="sub">${ago(groupKilled(g.id) || null)} ${on}/${mem.length} online</span></div>
+      ${mem.length ? `<div class="tree">${[...mem].sort(byNotify).map(playerItem).join('')}</div>` : ''}`;
+  }).join('') || '<div class="muted">keine</div>';
+
+  $('#playerList').innerHTML = [...S.players].sort((a, b) => (b.notify || 0) - (a.notify || 0)).map(playerItem).join('') || '<div class="muted">keine</div>';
+
+  $('#serverList').innerHTML = S.servers.map(s =>
+    `<div class="item ${isSel('server', s.id)}" onclick="select('server',${s.id})">${dot(s.last_status)}${esc(s.name || s.address)}<span class="sub">${s.last_status === 'up' ? `${s.last_players}/${s.last_max}` : ''}</span></div>`
+  ).join('') || '<div class="muted">keine</div>';
+}
+
+// Drag a player from the sidebar onto a group to add it
+function dragOver(e) { if (e.dataTransfer.types.includes('text/player')) { e.preventDefault(); e.currentTarget.classList.add('drop'); } }
+function dropOnGroup(e, gid) {
+  e.preventDefault();
+  e.currentTarget.classList.remove('drop');
+  const pid = Number(e.dataTransfer.getData('text/player'));
+  if (pid) act(() => api('POST', `/api/groups/${gid}/members`, { player_id: pid }));
+}
+
+function select(kind, id) { sel = { kind, id }; renderSidebar(); $('#deathsItem').classList.toggle('sel', kind === 'deaths'); renderMain(); }
+
+// ---------- aggregation ----------
+function slot(ts) { const d = new Date(ts * 1000); return { wd: (d.getDay() + 6) % 7, hr: d.getHours(), day: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }; }
+
+// rows: [{ts, value|null}] -> week[7][24] and daily Map(day -> [24]); cell = {sum, n, max}
+function aggregate(rows) {
+  const mk = () => ({ sum: 0, n: 0, max: 0 });
+  const week = DAYS.map(() => Array.from({ length: 24 }, mk));
+  const daily = new Map();
+  for (const r of rows) {
+    if (r.value == null) continue;
+    const s = slot(r.ts);
+    if (!daily.has(s.day)) daily.set(s.day, Array.from({ length: 24 }, mk));
+    for (const c of [week[s.wd][s.hr], daily.get(s.day)[s.hr]]) { c.sum += r.value; c.n++; c.max = Math.max(c.max, r.value); }
+  }
+  return { week, daily };
+}
+
+function buildRows(kind, samples) {
+  if (kind === 'player')
+    return { rows: samples.map(s => ({ ts: s.ts, value: !known(s.status) ? null : (isOn(s.status) ? 1 : 0) })), pct: true, color: 'green', label: 'online' };
+  if (kind === 'server') {
+    const max = Math.max(1, ...samples.map(s => s.value));
+    return { rows: samples.map(s => ({ ts: s.ts, value: s.status === 'up' ? s.value : null })), pct: false, scaleMax: max, color: 'blue', label: 'Spieler Ø' };
+  }
+  // group: one row per poll round
+  const byTs = new Map();
+  for (const s of samples) {
+    if (!byTs.has(s.ts)) byTs.set(s.ts, { on: 0, known: 0 });
+    const r = byTs.get(s.ts);
+    if (known(s.status)) { r.known++; if (isOn(s.status)) r.on++; }
+  }
+  const size = groupMembers(sel.id).length || 1;
+  const rows = [...byTs].map(([ts, r]) => ({ ts, value: r.known === 0 ? null : groupMode === 'alloff' ? (r.on === 0 ? 1 : 0) : r.on }));
+  if (groupMode === 'alloff') return { rows, pct: true, color: 'red', label: 'keiner online gesehen' };
+  return { rows, pct: false, scaleMax: size, color: 'green', label: groupMode === 'max' ? 'max online' : 'online Ø', useMax: groupMode === 'max' };
+}
+
+const cellValue = (c, cfg) => !c.n ? null : cfg.useSum ? c.sum : cfg.useMax ? c.max : c.sum / c.n;
+// How much a cell can be trusted: 1 = a full hour of polls; few polls fade out and get a dashed edge
+const fullHour = () => 60 / Math.max(1, Number(S.settings.interval_min) || 5);
+const conf = (n, cfg, full = fullHour()) => cfg.useSum ? (n ? 1 : 0) : Math.min(1, n / full);
+function color(v, cfg, c = 1) {
+  if (v == null) return '#161c25';
+  const t = Math.min(1, cfg.pct ? v : v / (cfg.scaleMax || 1));
+  const hue = { green: 145, blue: 210, red: 2 }[cfg.color];
+  return `hsl(${hue} ${30 + t * 50}% ${16 + t * 34}% / ${(0.15 + 0.85 * c).toFixed(2)})`;
+}
+const label = (v, cfg) => v == null ? '' : cfg.pct ? Math.round(v * 100) : Math.round(v * 10) / 10;
+const valText = (v, cfg) => v == null ? 'keine Daten' : `${label(v, cfg)}${cfg.pct ? '%' : ''} ${cfg.label}`;
+const sureText = (n, cfg, full) => cfg.useSum ? '' : ` · ${n} Messungen (≈${Math.round(n * (60 / fullHour()))} min beobachtet)${conf(n, cfg, full) < 0.5 ? ' · unsicher' : ''}`;
+// one heat cell; numbers only where the data is solid enough to read
+function heatCell(c, cfg, title, full) {
+  const v = cellValue(c, cfg), k = conf(c.n, cfg, full);
+  const cls = v == null ? 'none' : k < 0.5 ? 'weak' : '';
+  const txt = v == null || k < 0.5 || (cfg.pct && v === 0) ? '' : label(v, cfg);
+  return `<td class="${cls}" style="background:${color(v, cfg, k)}" title="${title} – ${valText(v, cfg)}${v == null ? '' : sureText(c.n, cfg, full)}">${txt}</td>`;
+}
+
+function weekTable(week, cfg) {
+  let h = '<table class="heat"><thead><tr><th></th>' + Array.from({ length: 24 }, (_, i) => `<th>${i % 3 === 0 ? pad(i) : ''}</th>`).join('') + '</tr></thead><tbody>';
+  week.forEach((row, d) => { h += `<tr><th>${DAYS[d]}</th>` + row.map((c, hr) => heatCell(c, cfg, `${DAYS[d]} ${pad(hr)}:00`)).join('') + '</tr>'; });
+  return h + '</tbody></table>';
+}
+
+function dailyTable(daily, cfg) {
+  const days = [...daily.keys()].sort().reverse();
+  if (!days.length) return '<p class="muted">Noch keine Daten.</p>';
+  let h = '<table class="heat daily"><thead><tr><th></th>' + Array.from({ length: 24 }, (_, i) => `<th>${i % 3 === 0 ? pad(i) : ''}</th>`).join('') + '</tr></thead><tbody>';
+  for (const day of days) {
+    const d = new Date(day + 'T12:00');
+    const name = `${DAYS[(d.getDay() + 6) % 7]} ${d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' })}`;
+    h += `<tr><th>${name}</th>` + daily.get(day).map((c, hr) => heatCell(c, cfg, `${name} ${pad(hr)}:00`)).join('') + '</tr>';
+  }
+  return h + '</tbody></table>';
+}
+
+function legend(cfg) {
+  const steps = [0, .25, .5, .75, 1].map(t => `<span class="sw" style="background:${color(cfg.pct ? t : t * (cfg.scaleMax || 1), cfg)}"></span>`).join('');
+  return `<div class="legend">0 ${steps} ${cfg.pct ? '100%' : (cfg.scaleMax || 1)} ${esc(cfg.label)}
+    · <span class="sw" style="background:${color(cfg.pct ? 1 : cfg.scaleMax || 1, cfg, 0)};outline:1px dashed #4a5a72"></span> blass/gestrichelt = wenig Messungen, unsicher
+    · <span class="sw" style="background:#161c25"></span> keine Daten</div>`;
+}
+
+// value per hour of day over all weekdays (average, or highest when useMax), with sample count
+function hourProfile(week, cfg) {
+  return Array.from({ length: 24 }, (_, hr) => {
+    let s = 0, n = 0, max = 0;
+    week.forEach(r => { const c = r[hr]; if (c.n) { s += c.sum; n += c.n; max = Math.max(max, c.max); } });
+    return { hr, n, v: !n ? null : cfg.useSum ? s : cfg.useMax ? max : s / n };
+  });
+}
+
+// bar chart: hour of day on x, value on y; faint dashed bars = few polls behind them
+function hourChart(week, cfg) {
+  const hours = hourProfile(week, cfg);
+  const full = fullHour(); // one fully observed hour before a bar counts as solid
+  const top = cfg.pct ? 1 : Math.max(cfg.scaleMax || 1, ...hours.map(h => h.v ?? 0));
+  const W = 760, H = 210, L = 36, B = 22, T = 14, bw = (W - L) / 24;
+  const y = v => H - B - (v / top) * (H - B - T);
+  let g = '';
+  for (const t of [0, .25, .5, .75, 1]) {
+    const v = t * top;
+    g += `<line x1="${L}" x2="${W}" y1="${y(v)}" y2="${y(v)}" stroke="#222c3a" ${t ? 'stroke-dasharray="2 4"' : ''}/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" fill="#8392a6" font-size="10">${cfg.pct ? Math.round(t * 100) + '%' : Math.round(v * 10) / 10}</text>`;
+  }
+  for (const h of hours) {
+    const x = L + h.hr * bw;
+    if (h.hr % 3 === 0) g += `<text x="${x + bw / 2}" y="${H - 6}" text-anchor="middle" fill="#8392a6" font-size="10">${pad(h.hr)}</text>`;
+    if (h.v == null) { g += `<rect x="${x + 3}" y="${H - B - 2}" width="${bw - 6}" height="2" rx="1" fill="#222c3a"><title>${pad(h.hr)}:00 – keine Daten</title></rect>`; continue; }
+    const k = conf(h.n, cfg, full), hh = Math.max(2, H - B - y(h.v));
+    g += `<rect x="${x + 3}" y="${H - B - hh}" width="${bw - 6}" height="${hh}" rx="3" fill="${color(h.v, cfg, k)}" ${k < 0.5 ? 'stroke="#4a5a72" stroke-dasharray="3 2"' : ''}><title>${pad(h.hr)}:00 – ${valText(h.v, cfg)}${sureText(h.n, cfg, full)}</title></rect>`;
+    if (k >= 0.5 && (h.v > 0 || !cfg.pct)) g += `<text x="${x + bw / 2}" y="${H - B - hh - 4}" text-anchor="middle" fill="#c9d4e3" font-size="9">${label(h.v, cfg)}${cfg.pct ? '%' : ''}</text>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px">${g}</svg>`;
+}
+
+function hourStats(week, cfg) {
+  const cells = [];
+  week.forEach((row, d) => row.forEach((c, hr) => { const v = cellValue(c, cfg); if (v != null && conf(c.n, cfg) >= 0.5) cells.push({ d, hr, v, n: c.n }); })); // weak cells would rank as false extremes
+  if (!cells.length) return '';
+  const fmt = c => `<li>${DAYS[c.d]} ${pad(c.hr)}:00 – <b>${label(c.v, cfg)}${cfg.pct ? '%' : ''}</b> <span class="muted">(${c.n}×)</span></li>`;
+  const asc = [...cells].sort((a, b) => a.v - b.v), desc = [...cells].sort((a, b) => b.v - a.v);
+  const hours = hourProfile(week, cfg).filter(x => x.v != null && conf(x.n, cfg) >= 0.5).sort((a, b) => a.v - b.v);
+  const hf = x => `${pad(x.hr)}:00 (${label(x.v, cfg)}${cfg.pct ? '%' : ''})`;
+  return `<div class="card"><div class="stats">
+    <div><b>Niedrigste Zeitfenster</b><ol>${asc.slice(0, 6).map(fmt).join('')}</ol></div>
+    <div><b>Höchste Zeitfenster</b><ol>${desc.slice(0, 6).map(fmt).join('')}</ol></div>
+  </div><p class="muted" style="margin:8px 0 0">Über alle Wochentage: am niedrigsten um ${hours.slice(0, 3).map(hf).join(', ')} · am höchsten um ${hours.slice(-3).reverse().map(hf).join(', ')}</p></div>`;
+}
+
+function eventsList(events) {
+  if (!events.length) return '<p class="muted">Noch keine Statuswechsel.</p>';
+  const grp = sel.kind === 'group';
+  const name = id => S.players.find(p => p.id === id)?.name || '?';
+  return '<table class="list"><tr><th>Zeit</th>' + (grp ? '<th>Spieler</th>' : '') + '<th>Wechsel</th><th>Quellen</th></tr>' + events.map(e =>
+    `<tr><td>${fmtTime(e.ts)}</td>${grp ? `<td>${esc(name(e.player_id))}</td>` : ''}<td>${dot(e.old)} ${STATUS_DE[e.old]} → ${dot(e.new)} ${STATUS_DE[e.new]}</td><td class="muted">${esc(e.detail)}</td></tr>`
+  ).join('') + '</table>';
+}
+
+// ---------- main view ----------
+// ---------- deaths (from Rust's own output_log.txt) ----------
+const CAUSE_DE = { player: 'Spieler', Suicide: 'Selbstmord / F1 kill', Cold: 'Kälte', Heat: 'Hitze', Hunger: 'Hunger', Thirst: 'Durst', Drowned: 'Ertrunken', Fall: 'Sturz', Bleeding: 'Verblutet', Radiation: 'Strahlung', entity: 'Objekt / NPC / Falle' };
+const causeText = d => d.cause === 'player' ? esc(d.killer) : esc(CAUSE_DE[d.cause] || d.cause);
+const weaponName = w => (w || '').replace(/\.entity$|\.weapon$/, '');
+const hitText = h => `${esc(weaponName(h.weapon))} → ${esc(h.area)}, ${esc(h.distance)}, ${esc(h.old_hp)}→${esc(h.new_hp)} HP`;
+const normPid = s => (s || '').trim().toLowerCase().replace(/^player_/, '');
+// Server player id of the killer: attacker of the "killed" combatlog row, else the most frequent player_* attacker
+function killerPid(d) {
+  const hits = (d.combat || []).filter(h => /^player_\d+$/.test(h.attacker));
+  const k = hits.find(h => h.info === 'killed');
+  if (k) return k.attacker;
+  const n = new Map(); hits.forEach(h => n.set(h.attacker, (n.get(h.attacker) || 0) + 1));
+  return [...n].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+}
+// Hit pattern of one killer: where the hits land (head/body/limbs) and averages
+const ZONES = [['Kopf', ['head']], ['Brust', ['chest']], ['Bauch', ['stomach', 'pelvis']], ['Arme/Hände', ['arm', 'hand']], ['Beine/Füße', ['leg', 'foot']]];
+function hitPattern(hits, kills) {
+  if (!hits.length) return '<div><b>Treffer-Muster</b><p class="muted">keine Daten (Combatlog fehlt)</p></div>';
+  const zone = a => ZONES.find(([, l]) => l.includes(a))?.[0] || 'sonstige';
+  const n = new Map(); hits.forEach(h => n.set(zone(h.area), (n.get(zone(h.area)) || 0) + 1));
+  const pct = c => Math.round(100 * c / hits.length);
+  const avg = (l, f) => { const v = l.map(f).filter(Number.isFinite); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN; };
+  const fin = hits.filter(h => h.info === 'killed');
+  const fix = (v, d = 1) => Number.isFinite(v) ? v.toFixed(d) : '–';
+  return `<div><b>Treffer-Muster</b> <span class="muted">(${hits.length} Treffer)</span><table class="list">${[...ZONES.map(([z]) => z), 'sonstige'].filter(z => n.get(z)).map(z => `<tr><td>${z}</td>
+      <td style="width:120px"><div style="background:var(--off);height:8px;border-radius:4px"><div style="width:${pct(n.get(z))}%;background:#e5534b;height:8px;border-radius:4px"></div></div></td><td>${pct(n.get(z))}%</td></tr>`).join('')}</table>
+    <table class="list">
+      <tr><td>Headshot-Quote</td><td><b>${pct(n.get('Kopf') || 0)}%</b></td></tr>
+      <tr><td>Kill-Schuss in den Kopf</td><td>${fin.length ? Math.round(100 * fin.filter(h => h.area === 'head').length / fin.length) + '%' : '–'}</td></tr>
+      <tr><td>Ø Distanz</td><td>${fix(avg(hits, h => parseFloat(h.distance)))} m</td></tr>
+      <tr><td>Ø Schaden pro Treffer</td><td>${fix(avg(hits, h => parseFloat(h.old_hp) - parseFloat(h.new_hp)))} HP</td></tr>
+      <tr><td>Ø Treffer pro Kill</td><td>${fix(hits.length / Math.max(1, kills))}</td></tr>
+    </table></div>`;
+}
+// Kills by one killer: timetable, server player ids, weapons, hour/weekday charts
+function killsSection(list, title) {
+  const pids = new Map(), weapons = new Map(), hits = [];
+  for (const d of list) {
+    const pid = killerPid(d); if (pid) pids.set(pid, Math.max(pids.get(pid) || 0, d.ts));
+    for (const h of d.combat || []) if (!pid || h.attacker === pid) hits.push(h) && weapons.set(weaponName(h.weapon), (weapons.get(weaponName(h.weapon)) || 0) + 1);
+  }
+  const { week } = aggregate(list.map(d => ({ ts: d.ts, value: 1 })));
+  const cfg = { pct: false, useSum: true, scaleMax: Math.max(1, ...week.flat().map(c => c.sum)), color: 'red', label: 'Kills' };
+  const srvName = s => S.servers.find(x => x.connect === s || x.address?.split(':')[0] === s?.split(':')[0])?.name || s || '';
+  return `<h2>${title} <span class="muted" style="font-weight:normal">(${list.length}× getötet)</span></h2>
+    <div class="card"><div class="stats">
+      <div><b>Server-Player-IDs</b><table class="list">${[...pids].sort((a, b) => b[1] - a[1]).map(([p, ts]) => `<tr><td><code>${esc(p)}</code></td><td class="muted">zuletzt ${fmtTime(ts)}</td></tr>`).join('') || '<tr><td class="muted">keine (Combatlog fehlt)</td></tr>'}</table></div>
+      ${hitPattern(hits, list.filter(d => d.combat?.length).length)}
+      <div><b>Benutzte Waffen</b><table class="list">${[...weapons].sort((a, b) => b[1] - a[1]).map(([w, n]) => `<tr><td>${esc(w)}</td><td>${n} Treffer</td></tr>`).join('') || '<tr><td class="muted">unbekannt (Combatlog fehlt)</td></tr>'}</table></div>
+    </div></div>
+    ${list.length ? `<b>Nach Uhrzeit</b>${hourChart(week, cfg)}<b>Nach Wochentag</b>${weekTable(week, cfg)}` : ''}
+    <table class="list"><tr><th>Zeit</th><th>Server-ID</th><th>Treffer auf dich</th><th>Server</th></tr>
+    ${list.map(d => `<tr><td>${fmtTime(d.ts)}</td><td><code>${esc(killerPid(d) || '–')}</code></td>
+      <td class="muted">${(d.combat || []).map(hitText).join('<br>')}</td><td class="muted">${esc(srvName(d.server))}</td></tr>`).join('') || '<tr><td class="muted">noch keine</td></tr>'}</table>`;
+}
+async function killsCard(p) {
+  if (!p.steam_id) return '';
+  const data = await api('GET', '/api/deaths');
+  return data.found ? killsSection(data.deaths.filter(d => d.killer_steam === p.steam_id), 'Kills an mir') : '';
+}
+let pidQuery = '';
+function pidSearch(deaths) {
+  const q = normPid(pidQuery);
+  if (!q) return '';
+  const hits = deaths.filter(d => normPid(killerPid(d)) === q || (d.combat || []).some(h => normPid(h.attacker) === q));
+  if (!hits.length) return `<p class="muted">player_${esc(q)} kommt in keinem Combatlog vor.</p>`;
+  const steams = [...new Set(hits.map(d => d.killer_steam).filter(Boolean))];
+  const who = steams.map(s => { const p = S.players.find(x => x.steam_id === s), d = hits.find(x => x.killer_steam === s);
+    return p ? `<a href="#" onclick="select('player',${p.id});return false">${esc(p.name)}</a> (in Liste)` : `${esc(d.killer)} (nicht in Liste) <button class="small" onclick="trackKiller('${esc(s)}')">Tracken</button>`; }).join(', ');
+  return `<p>player_${esc(q)} = ${who || 'unbekannt'}</p>` + killsSection(hits, `player_${esc(q)}`);
+}
+
+async function renderDeaths() {
+  const data = await api('GET', '/api/deaths');
+  if (!data.found) {
+    $('#main').innerHTML = `<h1>Meine Tode</h1><p class="muted">Rust-Logdatei nicht gefunden: <code>${esc(data.file || '–')}</code>.
+      Pfad unter Einstellungen → „Rust-Logdatei“ eintragen (liegt im Rust-Installationsordner, <code>output_log.txt</code>).</p>`;
+    return;
+  }
+  const deaths = data.deaths.filter(d => !range || d.ts >= Date.now() / 1000 - range * 86400);
+  const tracked = new Set(S.players.map(p => p.steam_id).filter(Boolean));
+  const killers = new Map();
+  for (const d of deaths) if (d.cause === 'player') {
+    const k = killers.get(d.killer_steam) || { name: d.killer, steam: d.killer_steam, n: 0, last: 0, weapons: new Map() };
+    k.n++; k.last = Math.max(k.last, d.ts);
+    for (const h of d.combat || []) k.weapons.set(h.weapon, (k.weapons.get(h.weapon) || 0) + 1);
+    killers.set(d.killer_steam, k);
+  }
+  const causes = new Map();
+  for (const d of deaths) causes.set(d.cause, (causes.get(d.cause) || 0) + 1);
+
+  const rows = deaths.map(d => ({ ts: d.ts, value: 1 }));
+  const { week } = aggregate(rows);
+  const maxCell = Math.max(1, ...week.flat().map(c => c.sum));
+  const cfg = { pct: false, useSum: true, scaleMax: maxCell, color: 'red', label: 'Tode' };
+
+  $('#main').innerHTML = `<h1>Meine Tode</h1>
+    <div class="muted">${deaths.length} Tode im Zeitraum · gelesen aus <code>${esc(data.file)}</code> (nur die Logdatei, das Spiel selbst wird nicht angefasst)</div>
+    <div class="row" style="margin-top:12px"><span class="muted">Zeitraum:</span>
+      <select onchange="range=+this.value;renderMain()">${[[1, '24 Stunden'], [7, '7 Tage'], [30, '30 Tage'], [0, 'alles']].map(([v, t]) => `<option value="${v}" ${v === range ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+    <div class="card"><div class="stats">
+      <div><b>Wer mich am meisten tötet</b><table class="list">${[...killers.values()].sort((a, b) => b.n - a.n).slice(0, 10).map(k => `<tr>
+        <td>${esc(k.name)}</td><td><b>${k.n}×</b></td><td class="muted">${esc([...k.weapons].sort((a, b) => b[1] - a[1]).slice(0, 2).map(([w]) => weaponName(w)).join(', '))}</td>
+        <td>${tracked.has(k.steam) ? `<a href="#" onclick="select('player',${S.players.find(p => p.steam_id === k.steam).id});return false">getrackt</a>` : `<button class="small" onclick="trackKiller('${esc(k.steam)}')">Tracken</button>`}</td></tr>`).join('') || '<tr><td class="muted">keine Spieler-Kills</td></tr>'}</table></div>
+      <div><b>Todesursachen</b><table class="list">${[...causes].sort((a, b) => b[1] - a[1]).map(([c, n]) => `<tr><td>${esc(CAUSE_DE[c] || c)}</td><td>${n}×</td></tr>`).join('')}</table></div>
+    </div></div>
+    <div class="card row"><span class="muted">Server-Player-ID suchen:</span><input id="pidQ" placeholder="player_69834341" value="${esc(pidQuery)}" onchange="pidQuery=this.value;renderMain()"></div>${pidSearch(data.deaths)}
+    <h2>Tode nach Uhrzeit</h2>${hourChart(week, cfg)}
+    <h2>Tode nach Wochentag</h2>${weekTable(week, cfg)}${legend(cfg)}
+    <h2>Alle Tode</h2><table class="list"><tr><th>Zeit</th><th>durch</th><th>Treffer auf dich (Combatlog)</th><th>Server</th></tr>
+    ${deaths.map(d => `<tr><td>${fmtTime(d.ts)}</td><td>${causeText(d)}</td>
+      <td class="muted">${d.combat ? d.combat.slice(0, 3).map(hitText).join('<br>') + (d.combat.length > 3 ? `<br>+${d.combat.length - 3} weitere` : '') : ''}</td>
+      <td class="muted">${esc(S.servers.find(s => s.address?.split(':')[0] === d.server?.split(':')[0] || s.connect === d.server)?.name || d.server || '')}</td></tr>`).join('')}</table>
+    <p class="muted" style="font-size:12px">Combatlog-Details erscheinen nur, wenn du nach dem Tod in der F1-Konsole <code>combatlog</code> eingibst
+      (oder per <code>bind k combatlog</code> auf eine Taste legst). Das ist ein normaler Spielbefehl.</p>`;
+}
+const trackKiller = steam => act(async () => { const r = await api('POST', '/api/players', { steam }); sel = { kind: 'player', id: r.id }; });
+
+async function renderMain() {
+  if (!sel) return;
+  if (sel.kind === 'deaths') return renderDeaths();
+  let head = '';
+  if (sel.kind === 'player') {
+    const p = S.players.find(x => x.id === sel.id); if (!p) return;
+    head = `<div class="row">${p.avatar ? `<img class="av" src="${esc(p.avatar)}">` : ''}<div><h1>${esc(p.name)}</h1>
+      <div class="muted">${dot(p.last_status)} ${STATUS_DE[p.last_status] || '–'} seit ${fmtTime(p.last_change)} · ${esc(p.last_detail || '')}</div>
+      <div><b>Zuletzt aktiv:</b> ${p.last_seen ? `${fmtTime(p.last_seen)} <span class="muted">(${esc(p.last_seen_detail || '')})</span>` : '<span class="muted">noch nie gesehen</span>'}</div>
+      <div class="muted" style="font-size:12px">${p.steam_id ? `<a href="https://steamcommunity.com/profiles/${esc(p.steam_id)}" target="_blank">Steam</a> · ` : ''}getrackt seit ${fmtTime(p.created)}</div></div></div>
+      <div class="card row">
+        <span class="muted">Gruppen:</span>${S.groups.map(g => `<label class="muted"><input type="checkbox" class="eGrp" value="${g.id}" ${S.members.some(m => m.group_id === g.id && m.player_id === p.id) ? 'checked' : ''}> ${esc(g.name)}</label>`).join('') || '<span class="muted">keine angelegt</span>'}
+        <label class="muted">Server <select id="eSrv">${serverOptions(p.server_id)}</select></label>
+        <label class="muted">Ingame-Name <input id="eAlias" value="${esc(p.alias || '')}" size="14"></label>
+        <label class="muted" title="Windows-Benachrichtigung, wenn der Spieler online geht oder nicht mehr online ist; steht oben in der Liste"><input type="checkbox" ${p.notify ? 'checked' : ''} onchange="setNotify(${p.id}, this.checked)"> 🔔 Notify</label>
+        <button onclick="savePlayer(${p.id})">Speichern</button>
+        <button class="danger" onclick="del('players',${p.id},'Spieler samt Verlauf löschen?')">Löschen</button>
+      </div>${await killsCard(p)}`;
+  } else if (sel.kind === 'server') {
+    const s = S.servers.find(x => x.id === sel.id); if (!s) return;
+    head = `<h1>${esc(s.name || s.address)}</h1><div class="muted">${dot(s.last_status)} ${STATUS_DE[s.last_status] || '–'} · ${s.last_players ?? 0}/${s.last_max ?? 0} Spieler · ${s.connect ? `connect ${esc(s.connect)} · ` : ''}Query ${esc(s.address || '–')}</div>
+      <div class="row" style="margin-top:8px"><button class="danger" onclick="del('servers',${s.id},'Server samt Verlauf löschen?')">Löschen</button></div>
+      ${await serverPlayersCard(s)}`;
+  } else {
+    const g = S.groups.find(x => x.id === sel.id); if (!g) return;
+    const mem = groupMembers(g.id);
+    const others = S.players.filter(p => !mem.includes(p));
+    const onNow = mem.filter(x => isOn(x.last_status)).length;
+    head = `<h1>${esc(g.name)}</h1><div class="muted">${dot(groupDot(onNow, mem.length))} ${onNow} von ${mem.length} gerade online</div>
+      <div class="card"><table class="list"><tr><th>Spieler</th><th>Status</th><th>seit</th><th>Quellen</th><th></th></tr>
+      ${mem.map(p => `<tr><td><a href="#" onclick="select('player',${p.id});return false">${esc(p.name)}</a></td><td>${dot(p.last_status)} ${STATUS_DE[p.last_status] || '–'}</td><td>${fmtTime(p.last_change)}</td><td class="muted">${esc(p.last_detail || '')}</td><td><button class="small danger" onclick="removeMember(${g.id},${p.id})">entfernen</button></td></tr>`).join('')}
+      </table>
+      <div class="row" style="margin-top:10px"><select id="addMem">${others.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>
+      <button onclick="addMember(${g.id})" ${others.length ? '' : 'disabled'}>Hinzufügen</button>
+      <button onclick="openPlayerDlg(${g.id})">Neuer Spieler in Gruppe</button>
+      <button class="danger" onclick="del('groups',${g.id},'Gruppe löschen? (Spieler bleiben erhalten)')" style="margin-left:auto">Gruppe löschen</button></div></div>`;
+  }
+
+  const opts = (list, cur) => list.map(([v, t]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${t}</option>`).join('');
+  const controls = `<div class="row" style="margin-top:18px"><span class="muted">Zeitraum:</span>
+    <select onchange="range=+this.value;renderMain()">${opts([[7, '7 Tage'], [30, '30 Tage'], [90, '90 Tage'], [0, 'alles']], range)}</select>
+    ${sel.kind === 'group' ? `<span class="muted">Ansicht:</span><select onchange="groupMode=this.value;renderMain()">${opts([['avg', 'Ø Spieler online'], ['max', 'max. Spieler online'], ['alloff', '% Zeit keiner online gesehen']], groupMode)}</select>` : ''}</div>`;
+
+  const data = await api('GET', `/api/data?kind=${sel.kind}&id=${sel.id}&days=${range}`);
+  const cfg = buildRows(sel.kind, data.samples);
+  const { week, daily } = aggregate(cfg.rows);
+  $('#main').innerHTML = head + controls +
+    `<h2>Nach Uhrzeit <span class="muted" style="font-weight:normal">(alle Wochentage zusammen, ${cfg.pct ? '% ' : ''}${esc(cfg.label)})</span></h2>${hourChart(week, cfg)}` +
+    `<h2>Nach Wochentag <span class="muted" style="font-weight:normal">(Wochentag × Uhrzeit)</span></h2>${weekTable(week, cfg)}${legend(cfg)}` +
+    hourStats(week, cfg) +
+    `<h2>Tagesverlauf <span class="muted" style="font-weight:normal">(jeder Tag seit Tracking-Start)</span></h2>${dailyTable(daily, cfg)}` +
+    (sel.kind !== 'server' ? `<h2>Log: Statuswechsel</h2>${eventsList(data.events)}` : '');
+}
+
+// Tracked players linked to this server + live player list (if the server shares it)
+async function serverPlayersCard(s) {
+  const tracked = S.players.filter(p => p.server_id === s.id);
+  const trackedNames = new Set(tracked.flatMap(p => [p.name, p.alias]).filter(Boolean).map(n => n.toLowerCase()));
+  let h = `<div class="card"><b>Getrackte Spieler auf diesem Server</b>
+    <table class="list">${tracked.map(p => `<tr><td><a href="#" onclick="select('player',${p.id});return false">${esc(p.name)}</a></td><td>${dot(p.last_status)} ${STATUS_DE[p.last_status] || '–'}</td><td class="muted">${esc(p.last_detail || '')}</td></tr>`).join('') || '<tr><td class="muted">keine</td></tr>'}</table>
+    <div class="row" style="margin-top:8px"><button onclick="openPlayerDlg(null, ${s.id})">Spieler per Steam-Profil hinzufügen</button></div></div>`;
+  const { list, polled } = await api('GET', `/api/servers/${s.id}/players`);
+  if (!polled) return h + '<div class="card muted">Spielerliste kommt nach der nächsten Abfrage.</div>';
+  if (!list) return h + `<div class="card muted">Dieser Server versteckt seine Spielerliste (nur die Anzahl ist sichtbar).
+    Spieler hier per Steam-Profil hinzufügen: Mit Steam API Key erkennt die App über Steam, ob der Spieler auf genau diesem Server ist
+    (der Spieler braucht öffentliche Spieldetails). Sonst zählt „spielt Rust“.</div>`;
+  const rows = [...list].sort((a, b) => a.name.localeCompare(b.name)).map(x => {
+    const known = trackedNames.has(x.name.toLowerCase());
+    return `<tr data-n="${esc(x.name.toLowerCase())}"><td>${esc(x.name)}</td><td class="muted">${Math.floor(x.secs / 3600)}h ${Math.floor(x.secs / 60) % 60}m online</td>
+      <td>${known ? '<span class="muted">getrackt</span>' : `<button class="small" onclick="trackName(${s.id}, this.dataset.name)" data-name="${esc(x.name)}">Tracken</button>`}</td></tr>`;
+  }).join('');
+  return h + `<div class="card"><div class="row"><b>Gerade online (${list.length})</b>
+    <input placeholder="Name filtern" oninput="const q=this.value.toLowerCase();document.querySelectorAll('#liveList tr').forEach(r=>r.style.display=r.dataset.n.includes(q)?'':'none')" style="margin-left:auto"></div>
+    <table class="list" id="liveList">${rows}</table>
+    <div class="hint muted" style="font-size:12px;margin-top:6px">Tracken per Name ist ungenau bei Namenswechsel. Besser zusätzlich das Steam-Profil eintragen.</div></div>`;
+}
+const trackName = (serverId, name) => act(async () => {
+  const r = await api('POST', '/api/players', { alias: name, server_id: serverId });
+  sel = { kind: 'player', id: r.id };
+});
+
+function serverOptions(current) {
+  return '<option value="">– keiner –</option>' + S.servers.map(s => `<option value="${s.id}" ${s.id === current ? 'selected' : ''}>${esc(s.name || s.address)}</option>`).join('');
+}
+
+// ---------- actions ----------
+async function act(fn) { try { await fn(); await load(); await renderMain(); } catch (e) { alert(e.message); } }
+const del = (what, id, msg) => confirm(msg) && act(async () => { await api('DELETE', `/api/${what}/${id}`); sel = null; $('#main').innerHTML = ''; });
+const setNotify = (id, on) => act(() => api('POST', `/api/players/${id}/notify`, { on }));
+const savePlayer = id => act(() => api('PUT', `/api/players/${id}`, { groups: [...document.querySelectorAll('.eGrp:checked')].map(c => Number(c.value)), server_id: Number($('#eSrv').value) || null, alias: $('#eAlias').value.trim() }));
+const addMember = gid => act(() => api('POST', `/api/groups/${gid}/members`, { player_id: $('#addMem').value }));
+const removeMember = (gid, pid) => act(() => api('DELETE', `/api/groups/${gid}/members/${pid}`));
+async function pollNow() { $('#pollInfo').textContent = 'Frage ab…'; await act(() => api('POST', '/api/poll')); }
+
+function openDlg(id) { const d = $('#' + id); d.querySelector('form').reset(); d.querySelector('.err').textContent = ''; d.showModal(); }
+function openPlayerDlg(groupId, serverId) {
+  openDlg('dlgPlayer');
+  const f = $('#dlgPlayer form');
+  f.server_id.innerHTML = serverOptions(serverId ?? null);
+  f.group_id.innerHTML = '<option value="">– keine –</option>' + S.groups.map(g => `<option value="${g.id}" ${g.id === groupId ? 'selected' : ''}>${esc(g.name)}</option>`).join('');
+}
+function openSettings() {
+  openDlg('dlgSettings');
+  $('#dlgSettings form').interval_min.value = S.settings.interval_min;
+  $('#steamSet').textContent = S.settings.steam_key_set ? '(gesetzt)' : '(nicht gesetzt)';
+  const f = $('#dlgSettings form'), st = S.settings;
+  $('#ghUser').textContent = st.gh_user ? `(eingeloggt als ${st.gh_user})` : st.gh_token_set ? '(Token ungültig?)' : '(nicht eingeloggt)';
+  f.rust_log.value = st.rust_log || ''; f.gh_repo.value = st.gh_repo; f.gh_path.value = st.gh_path; f.sync_interval_min.value = st.sync_interval_min;
+  for (const k of ['sync_enabled', 'sync_players', 'sync_servers', 'sync_groups', 'sync_history']) f[k].checked = st[k];
+  $('#syncInfo').textContent = syncText();
+}
+const syncText = () => S.sync?.last ? `${S.sync.ok ? '✓' : '✗'} ${fmtTime(S.sync.last)}: ${S.sync.message}` : '';
+async function syncNowUi(btn) {
+  btn.disabled = true; $('#syncInfo').textContent = 'synchronisiere…';
+  try { S.sync = await api('POST', '/api/sync'); } catch (e) { S.sync = { last: Date.now() / 1000, ok: false, message: e.message }; }
+  btn.disabled = false; $('#syncInfo').textContent = syncText();
+  await load(); if (sel) renderMain();
+}
+
+async function submitForm(e, fn) {
+  e.preventDefault();
+  const f = e.target, err = f.querySelector('.err');
+  const data = Object.fromEntries(new FormData(f));
+  err.textContent = 'Speichere…';
+  try { const r = await fn(data); f.closest('dialog').close(); await load(); if (r) select(r[0], r[1]); else renderMain(); }
+  catch (x) { err.textContent = x.message; }
+  return false;
+}
+const submitPlayer = e => submitForm(e, async d => {
+  const r = await api('POST', '/api/players', { ...d, server_id: Number(d.server_id) || null, group_id: Number(d.group_id) || null });
+  return ['player', r.id];
+});
+const submitServer = e => submitForm(e, async d => ['server', (await api('POST', '/api/servers', d)).id]);
+const submitGroup = e => submitForm(e, async d => ['group', (await api('POST', '/api/groups', d)).id]);
+const submitSettings = e => submitForm(e, async d => {
+  const f = e.target;
+  const body = { interval_min: d.interval_min, rust_log: d.rust_log, gh_repo: d.gh_repo, gh_path: d.gh_path, sync_interval_min: d.sync_interval_min };
+  for (const k of ['sync_enabled', 'sync_players', 'sync_servers', 'sync_groups', 'sync_history']) body[k] = f[k].checked;
+  if (d.steam_key) body.steam_key = d.steam_key;
+  if (d.gh_token) body.gh_token = d.gh_token;
+  await api('POST', '/api/settings', body);
+});
+
+// The page only works when served by server.js, not when the file is opened directly.
+if (!location.protocol.startsWith('http')) {
+  document.body.innerHTML = '<main><h1>Player Tracker</h1><p>Diese Datei direkt geöffnet funktioniert nicht.</p>' +
+    '<p>Server starten (<code>start.cmd</code> oder <code>start-hidden.vbs</code>) und dann ' +
+    '<a href="http://127.0.0.1:8787/">http://127.0.0.1:8787/</a> öffnen.</p></main>';
+  throw new Error('not served over http');
+}
+load();
+setInterval(async () => {
+  await load();
+  if (sel && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input,select')) renderMain();
+}, 60000);
+setInterval(() => load().catch(() => {}), 15000); // new deaths show up in the sidebar within ~25 s
+setInterval(() => document.querySelectorAll('.ago').forEach(e => { e.textContent = '☠ ' + agoText(+e.dataset.ts); }), 1000);
+</script>
+</body>
+</html>
