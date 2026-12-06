@@ -508,7 +508,7 @@ async function renderMain() {
       <div class="row" style="margin-top:10px"><select id="addMem">${others.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select>
       <button onclick="addMember(${g.id})" ${others.length ? '' : 'disabled'}>Hinzufügen</button>
       <button onclick="openPlayerDlg(${g.id})">Neuer Spieler in Gruppe</button>
-      <button class="danger" onclick="del('groups',${g.id},'Gruppe löschen? (Spieler bleiben erhalten)')" style="margin-left:auto">Gruppe löschen</button></div></div>`;
+      <button class="danger" onclick="del('groups',${g.id},'Gruppe löschen? (Spieler bleiben erhalten)')" style="margin-left:auto">Gruppe löschen</button></div></div>${basesCard(g.id)}`;
   }
 
   const opts = (list, cur) => list.map(([v, t]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${t}</option>`).join('');
@@ -561,6 +561,17 @@ function serverOptions(current) {
 // ---------- actions ----------
 async function act(fn) { try { await fn(); await load(); await renderMain(); } catch (e) { alert(e.message); } }
 const del = (what, id, msg) => confirm(msg) && act(async () => { await api('DELETE', `/api/${what}/${id}`); sel = null; $('#main').innerHTML = ''; });
+// known bases of a group (grid cell on the Rust map, size, note)
+function basesCard(gid) {
+  const list = (S.bases || []).filter(b => b.group_id === gid);
+  return `<div class="card"><b>Basen</b>
+    <table class="list">${list.length ? '<tr><th>Grid</th><th>Größe</th><th>Notiz</th><th>eingetragen</th><th></th></tr>' : ''}${list.map(b => `<tr><td><b>${esc(b.grid)}</b></td><td>${esc(b.size || '–')}</td><td class="muted">${esc(b.note || '')}</td><td class="muted">${fmtTime(b.created)}</td>
+      <td><button class="small danger" onclick="delBase(${b.id})">entfernen</button></td></tr>`).join('') || '<tr><td class="muted">noch keine Basis eingetragen</td></tr>'}</table>
+    <div class="row" style="margin-top:10px"><input id="bGrid" placeholder="Grid, z. B. L21" size="10"><input id="bSize" placeholder="Größe, z. B. 2x2" size="12">
+      <input id="bNote" placeholder="Notiz (optional)" style="flex:1"><button onclick="addBase(${gid})">Basis hinzufügen</button></div></div>`;
+}
+const addBase = gid => act(() => api('POST', `/api/groups/${gid}/bases`, { grid: $('#bGrid').value, size: $('#bSize').value, note: $('#bNote').value }));
+const delBase = id => confirm('Basis entfernen?') && act(() => api('DELETE', `/api/bases/${id}`));
 const setNotify = (id, on) => act(() => api('POST', `/api/players/${id}/notify`, { on }));
 const savePlayer = id => act(() => api('PUT', `/api/players/${id}`, { groups: [...document.querySelectorAll('.eGrp:checked')].map(c => Number(c.value)), server_id: Number($('#eSrv').value) || null, alias: $('#eAlias').value.trim() }));
 const addMember = gid => act(() => api('POST', `/api/groups/${gid}/members`, { player_id: $('#addMem').value }));

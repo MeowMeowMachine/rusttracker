@@ -36,6 +36,8 @@ CREATE INDEX IF NOT EXISTS events_player ON events (player_id, ts);
 // migration: game "connect" address (host:gameport), separate from the A2S query address
 try { db.exec('ALTER TABLE servers ADD COLUMN connect TEXT'); } catch { /* column exists */ }
 try { db.exec('ALTER TABLE players ADD COLUMN notify INTEGER DEFAULT 0'); } catch { /* column exists */ }
+// known bases of a group: map grid cell (e.g. L21), size (e.g. 2x2), free note
+db.exec('CREATE TABLE IF NOT EXISTS bases (id INTEGER PRIMARY KEY, group_id INTEGER NOT NULL, grid TEXT NOT NULL, size TEXT, note TEXT, created INTEGER)');
 const lastLists = new Map(); // server id -> [{name, secs}] from the last poll, null if hidden
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -558,6 +560,7 @@ function state() {
     servers: db.prepare('SELECT * FROM servers ORDER BY name COLLATE NOCASE').all(),
     groups: db.prepare('SELECT * FROM groups ORDER BY name COLLATE NOCASE').all(),
     members: db.prepare('SELECT * FROM group_members').all(),
+    bases: db.prepare('SELECT * FROM bases ORDER BY created').all(),
     settings: {
       steam_key_set: !!getSetting('steam_key'),
       interval_min: Number(getSetting('interval_min', '5')),
@@ -635,8 +638,16 @@ const routes = {
   'DELETE /api/groups/:id': (b, id) => {
     db.prepare('DELETE FROM groups WHERE id=?').run(id);
     db.prepare('DELETE FROM group_members WHERE group_id=?').run(id);
+    db.prepare('DELETE FROM bases WHERE group_id=?').run(id);
     return { ok: true };
   },
+  'POST /api/groups/:id/bases': (b, id) => {
+    const grid = String(b.grid || '').trim().toUpperCase();
+    if (!/^[A-Z]{1,2}[0-9]{1,2}$/.test(grid)) throw new Error('Grid wie auf der Rust-Karte angeben, z. B. L21');
+    db.prepare('INSERT INTO bases (group_id, grid, size, note, created) VALUES (?,?,?,?,?)').run(id, grid, String(b.size || '').trim().slice(0, 40), String(b.note || '').trim().slice(0, 200), now());
+    return { ok: true };
+  },
+  'DELETE /api/bases/:id': (b, id) => { db.prepare('DELETE FROM bases WHERE id=?').run(id); return { ok: true }; },
   'POST /api/groups/:id/members': (b, id) => {
     db.prepare('INSERT OR IGNORE INTO group_members VALUES (?,?)').run(id, Number(b.player_id));
     return { ok: true };
