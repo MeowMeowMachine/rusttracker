@@ -7,12 +7,14 @@ const dgram = require('node:dgram');
 const dns = require('node:dns').promises;
 const { DatabaseSync } = require('node:sqlite');
 const { execFile } = require('node:child_process');
+const { startClan } = require('./clan');
 
 const PORT = Number(process.env.PORT) || 8787;
 const HOST = process.env.HOST || '127.0.0.1'; // Pi: HOST=0.0.0.0 to reach it from the LAN
 const DIR = process.env.DATA_DIR || __dirname; // DATA_DIR: where tracker.db lives
 const APP_DIR = __dirname;
 const RUST_APPID = '252490';
+const STEAM_API = process.env.STEAM_API || 'https://api.steampowered.com'; // STEAM_API: test override
 
 // ---------- database ----------
 const db = new DatabaseSync(path.join(DIR, 'tracker.db'));
@@ -66,7 +68,7 @@ async function resolveSteamId(input) {
   if (p.id) return p.id;
   const key = getSetting('steam_key');
   if (key) {
-    const j = await fetchJson(`https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/?key=${key}&vanityurl=${encodeURIComponent(p.vanity)}`);
+    const j = await fetchJson(`${STEAM_API}/ISteamUser/ResolveVanityURL/v1/?key=${key}&vanityurl=${encodeURIComponent(p.vanity)}`);
     if (j.response?.success === 1) return j.response.steamid;
   }
   const xml = await fetchText(`https://steamcommunity.com/id/${encodeURIComponent(p.vanity)}/?xml=1`);
@@ -88,7 +90,7 @@ async function steamStatuses(steamIds) {
   if (key) {
     for (let i = 0; i < steamIds.length; i += 100) {
       const ids = steamIds.slice(i, i + 100).join(',');
-      const j = await fetchJson(`https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=${key}&steamids=${ids}`);
+      const j = await fetchJson(`${STEAM_API}/ISteamUser/GetPlayerSummaries/v2/?key=${key}&steamids=${ids}`);
       for (const s of j.response?.players ?? []) {
         // personastate is public even for private profiles; only gameid needs a public profile
         let status;
@@ -212,6 +214,7 @@ async function findQueryPort(host, gamePort) {
 const rank = { invisible: 3, ingame: 3, online: 2, offline: 1, private: 0.5, unknown: 0 };
 let polling = false, lastPoll = 0, lastPollErrors = [];
 let current = null, again = false;
+let afterPoll = () => {}; // the clan dashboard refreshes its live views after each poll
 
 // One poll at a time; a request during a running poll queues exactly one more run.
 function pollAll() {
@@ -284,6 +287,7 @@ async function pollOnce() {
     lastPoll = ts;
     lastPollErrors = errors;
     if (errors.length) console.log(new Date().toISOString(), 'poll errors:', errors.join(' ; '));
+    afterPoll();
   }
 }
 
@@ -569,6 +573,9 @@ function state() {
       sync_enabled: syncOpt('sync_enabled'), sync_players: syncOpt('sync_players'), sync_servers: syncOpt('sync_servers'),
       sync_groups: syncOpt('sync_groups'), sync_history: syncOpt('sync_history'),
       rust_log: rustLogPath(),
+      clan_port: clan.port, clan_host: clan.host, clan_password_env: !!process.env.CLAN_PASSWORD,
+      clan_password_set: !!(process.env.CLAN_PASSWORD || getSetting('clan_password')),
+      clan_local_member: Number(getSetting('clan_local_member')) || null,
     },
     sync: syncState,
     poll: { lastPoll, polling, errors: lastPollErrors },
@@ -672,6 +679,9 @@ const routes = {
     }
     if (b.gh_path) setSetting('gh_path', b.gh_path.trim());
     if (b.rust_log !== undefined) { setSetting('rust_log', b.rust_log.trim()); readRustLog(); }
+    if (b.clan_password?.trim()) setSetting('clan_password', b.clan_password.trim());
+    if (b.clan_password_clear) setSetting('clan_password', '');
+    if (b.clan_local_member !== undefined) setSetting('clan_local_member', Number(b.clan_local_member) || '');
     if (b.sync_interval_min) setSetting('sync_interval_min', Math.max(1, Number(b.sync_interval_min)));
     for (const k of ['sync_enabled', 'sync_players', 'sync_servers', 'sync_groups', 'sync_history'])
       if (b[k] !== undefined) setSetting(k, b[k] ? '1' : '0');
@@ -720,9 +730,14 @@ function matchRoute(method, pathname) {
   return null;
 }
 
+// ---------- clan dashboard (own port CLAN_PORT, default 8790; see clan.js) ----------
+const clan = startClan({ db, now, getSetting, setSetting, resolveSteamId, steamStatuses, pollAll, publicDir: path.join(APP_DIR, 'public'), host: HOST, trackerPort: PORT });
+afterPoll = clan.onPoll;
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${HOST}`);
   try {
+    if (url.pathname.startsWith('/api/clan/')) return clan.handleApi(req, res, url, true); // tracker port: trusted
     if (url.pathname.startsWith('/api/')) {
       const hit = matchRoute(req.method, url.pathname);
       if (!hit) return send(res, 404, { error: 'not found' });
