@@ -98,7 +98,10 @@ optional (set them in the same tab; the test button sends a test alarm to every 
   lets priority-5 messages ring through "do not disturb". Topics on ntfy.sh are public by name, hence the random topic;
   your own ntfy server with a token works too.
 - **Discord** webhook: `@everyone` with the alarm.
-- **Telegram call** via CallMeBot (free, unofficial): each member allows CallMeBot once and enters their `@name` under Team.
+- **Telegram call** via CallMeBot (free, unofficial): reads the alarm out and also sends it as a Telegram message. Each
+  member once allows CallMeBot (https://api2.callmebot.com/txt/login.php or `/start` to CallMeBot_txtbot in Telegram),
+  does not set Telegram's privacy setting for calls to "Nobody", and enters their `@name` under Team. "Testanruf" in the
+  dashboard calls only that one person. Free calls share one queue at CallMeBot and can come late.
 - **Phone call** via Twilio (paid, a few cents per call): Account SID, auth token and a Twilio number; each member enters
   a phone number under Team (shown masked, never sent to browsers). The call reads the alarm out in German.
 

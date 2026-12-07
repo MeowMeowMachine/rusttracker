@@ -564,7 +564,7 @@ function memberEditor(m) {
       <label>Handynummer für den Anruf<input data-draft="phone" value="${esc(d.phone)}" inputmode="tel" autocomplete="off" placeholder="${m.phone ? `gespeichert: ${esc(m.phone)}` : '+4915112345678'}"></label>
       <label>Telegram für den Telegram-Anruf<input data-draft="telegram" value="${esc(d.telegram)}" autocomplete="off" placeholder="${m.telegram ? `gespeichert: ${esc(m.telegram)}` : '@deinname'}"></label>
       ${m.phone || m.telegram ? `<button type="button" data-act="contacts-clear" data-id="${m.id}">Nummer und Telegram löschen</button>` : ''}
-      <p class="hint">Wird nur für den Raid-Alarm genutzt und anderen nie ganz angezeigt.</p>
+      <p class="hint">Wird nur für den Raid-Alarm genutzt und anderen nie ganz angezeigt. Für den Telegram-Anruf einmal CallMeBot erlauben (<a href="https://api2.callmebot.com/txt/login.php" target="_blank" rel="noopener noreferrer">hier freischalten</a>) und in Telegram Anrufe nicht auf „Niemand“ stellen. Danach unter „Alarm & Rust+“ mit „Testanruf“ prüfen.</p>
     </fieldset>
     <div class="row wide"><button class="primary" type="submit">Speichern</button><button type="button" data-act="member-edit" data-id="${m.id}">Abbrechen</button><button type="button" class="danger" data-act="member-remove" data-id="${m.id}">Aus dem Team nehmen</button></div>
   </form>`;
@@ -890,7 +890,13 @@ function channelsBox(al) {
       </fieldset>
       <fieldset><legend>Telegram-Anruf (CallMeBot, kostenlos)</legend>
         <label class="check-line"><input type="checkbox" data-model-check="f.alCallmebot" ${pick('alCallmebot', al.callmebot) ? 'checked' : ''}> bei einem Raid alle mit Telegram-Namen anrufen</label>
-        <p class="hint">Ruft über Telegram an und liest den Alarm vor. Jeder erlaubt CallMeBot einmal (<a href="https://www.callmebot.com/?p=5310" target="_blank" rel="noopener noreferrer">Anleitung</a>) und trägt unter Team seinen Telegram-Namen ein. Inoffizieller Dienst ohne Garantie.</p>
+        <p class="hint">Ruft über Telegram an, liest den Alarm vor und schickt ihn zusätzlich als Telegram-Nachricht. Jeder macht einmal:</p>
+        <ol class="steps">
+          <li>CallMeBot erlauben: <a href="https://api2.callmebot.com/txt/login.php" target="_blank" rel="noopener noreferrer">hier freischalten</a> oder in Telegram <code>/start</code> an <a href="https://t.me/CallMeBot_txtbot" target="_blank" rel="noopener noreferrer">CallMeBot_txtbot</a> schicken.</li>
+          <li>In Telegram unter Einstellungen → Privatsphäre und Sicherheit → Anrufe nicht „Niemand“ wählen. Am Handy Telegram bei „Nicht stören“ erlauben.</li>
+          <li>Unter Team den eigenen Telegram-Namen (<code>@name</code>) eintragen und unten mit „Testanruf“ prüfen.</li>
+        </ol>
+        <p class="hint">Kostenloser, inoffizieller Dienst ohne Garantie (<a href="https://www.callmebot.com/telegram-call-api/" target="_blank" rel="noopener noreferrer">Anleitung von CallMeBot</a>): Alle Anrufe laufen über eine gemeinsame Warteschlange und können sich verzögern.</p>
       </fieldset>
       <fieldset><legend>Echter Handy-Anruf (Twilio, kostenpflichtig)</legend>
         <label>Account SID${saved(al.twilio_sid_set)}<input data-model="f.alTwSid" value="${esc(f.alTwSid || '')}" placeholder="${al.twilio_sid_set ? 'leer lassen = behalten' : 'AC…'}" autocomplete="off"></label>
@@ -905,14 +911,18 @@ function channelsBox(al) {
       <div class="row"><button class="primary" type="submit">Speichern</button>${al.discord_set || al.twilio_sid_set || al.twilio_token_set ? '<button type="button" class="danger" data-act="alarm-clear">Discord und Twilio löschen</button>' : ''}</div>
     </form>
     <h3>Wer wird alarmiert?</h3>
-    <ul class="callable">${activeMembers().map(m => `<li>${avatar(m, 'xs')} ${esc(m.name)}: ${!m.alarm ? '<span class="muted">will keinen Alarm</span>'
-      : [m.phone && `Anruf ${esc(m.phone)}`, m.telegram && `Telegram ${esc(m.telegram)}`].filter(Boolean).join(', ') || '<span class="muted">nur Push und Discord (Nummer unter Team eintragen)</span>'}</li>`).join('') || '<li class="empty">Noch keine Mitglieder.</li>'}</ul>
+    <ul class="callable">${activeMembers().map(m => {
+      const callable = m.alarm && ((al.callmebot && m.telegram) || (al.twilio_set && m.phone));
+      return `<li><span>${avatar(m, 'xs')} ${esc(m.name)}: ${!m.alarm ? '<span class="muted">will keinen Alarm</span>'
+        : [m.phone && `Anruf ${esc(m.phone)}`, m.telegram && `Telegram ${esc(m.telegram)}`].filter(Boolean).join(', ') || '<span class="muted">nur Push und Discord (Nummer unter Team eintragen)</span>'}</span>
+        ${callable ? `<button type="button" data-act="test-call" data-id="${m.id}" title="Ruft nur ${esc(m.name)} an, sonst niemanden">Testanruf</button>` : ''}</li>`;
+    }).join('') || '<li class="empty">Noch keine Mitglieder.</li>'}</ul>
     <div class="row"><button data-act="alarm-test">Test-Alarm an alle Kanäle</button><button data-act="sound-test">Sirene testen</button></div>
   </section>`;
 }
 function alarmLog(al) {
   return `<section class="plate"><h2>Letzte Alarme</h2><ol class="alarm-log">${al.last.map(a => `<li><div><b>${a.test ? 'Test' : 'Raid'}</b> ${esc(a.text)} ${ago(a.ts)}</div>
-    <div class="results">${a.results.map(r => `<span class="${r.ok ? 'ok' : 'bad'}">${r.ok ? '✓' : '✗'} ${esc(r.channel)}${r.ok ? '' : `: ${esc(r.error || 'Fehler')}`}</span>`).join('') || '<span class="muted">kein Kanal eingerichtet, nur das Dashboard</span>'}</div></li>`).join('')
+    <div class="results">${a.results.map(r => `<span class="${r.ok ? 'ok' : 'bad'}"${r.info ? ` title="Antwort: ${esc(r.info)}"` : ''}>${r.ok ? '✓' : '✗'} ${esc(r.channel)}${r.ok ? '' : `: ${esc(r.error || 'Fehler')}`}</span>`).join('') || '<span class="muted">kein Kanal eingerichtet, nur das Dashboard</span>'}</div></li>`).join('')
     || '<li class="empty">Noch kein Alarm.</li>'}</ol></section>`;
 }
 
@@ -1120,6 +1130,16 @@ const ACT = {
     if (!confirm('Test-Alarm an alle Kanäle schicken? Eingetragene Telefone klingeln wirklich.')) return;
     toast(alarmSummary((await api('POST', '/api/clan/alarm/test', {})).results), 'alarm');
   },
+  async 'test-call'(el) {
+    const name = S.members.find(m => m.id === Number(el.dataset.id))?.name || 'diese Person';
+    if (!confirm(`${name} jetzt testweise anrufen? Nur ${name} wird angerufen.`)) return;
+    el.disabled = true;
+    el.textContent = 'ruft an …';
+    try {
+      const { results } = await api('POST', '/api/clan/alarm/test-call', { member_id: Number(el.dataset.id) });
+      toast(`Testanruf an ${name}: ${alarmSummary(results)}`, results.every(r => r.ok) ? 'alarm' : 'error');
+    } finally { el.disabled = false; el.textContent = 'Testanruf'; }
+  },
   async 'alarm-ack'() { closeAlarm(); await api('POST', '/api/clan/alarm/ack', {}); },
   'alarm-close'() { closeAlarm(); },
   'sound-test'() { siren(2); },
@@ -1162,7 +1182,7 @@ const ACT = {
   },
 };
 const alarmSummary = results => (results.length
-  ? results.map(r => `${r.ok ? '✓' : '✗'} ${r.channel}`).join(', ')
+  ? results.map(r => `${r.ok ? '✓' : '✗'} ${r.channel}${r.ok ? '' : ` (${r.error || 'Fehler'})`}`).join(', ')
   : 'Kein Kanal eingerichtet: alarmiert wurde nur das Dashboard.');
 
 const SUBMIT = {

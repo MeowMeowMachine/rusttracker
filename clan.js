@@ -958,6 +958,23 @@ function startClan(ctx) {
       return { ntfy_url: c.ntfy_url };
     },
     'POST /alarm/test': async ({ actor }) => ({ results: await raidAlarm({ text: `ausgelöst von ${nameOf(actor)} im Dashboard`, source: 'test', test: true, by: actor }) }),
+    // calls only this one person (Telegram and/or phone), no push, no Discord: everyone can check their own call
+    'POST /alarm/test-call': async ({ body, actor }) => {
+      const m = member(Number(body.member_id) || actor);
+      if (!m?.active) throw new Error('Wen anrufen? Mitglied wählen.');
+      const cfg = alarmCfg(), viaTg = cfg.callmebot && m.telegram, viaPhone = cfg.twilio_sid && cfg.twilio_token && cfg.twilio_from && m.phone;
+      if (!viaTg && !viaPhone) {
+        throw new Error(m.telegram || m.phone
+          ? `Für ${m.name} ist kein passender Anruf-Dienst eingeschaltet (unten bei den Alarm-Kanälen CallMeBot oder Twilio einrichten).`
+          : `Für ${m.name} ist weder Telegram-Name noch Handynummer eingetragen (unter Team bearbeiten).`);
+      }
+      const text = `Testanruf vom Clan-Dashboard für ${m.name}. Wenn du das hörst, klappt der Raid-Alarm.`;
+      const results = await sendAlarm({ title: 'Test-Anruf', text, clan: clanName(), urgent: true, cfg, people: [{ name: m.name, phone: m.phone, telegram: m.telegram }], only: 'calls' });
+      const w = currentWipe();
+      q('INSERT INTO clan_alarms (ts, wipe_id, source, text, test, results) VALUES (?,?,?,?,?,?)').run(now(), w.id, 'test-call', `Testanruf an ${m.name}`, 1, JSON.stringify(results));
+      changed(['alarm', 'activity'], activity('alarm', `📞 Testanruf an ${m.name}${actor && actor !== m.id ? ` (von ${nameOf(actor)})` : ''}`, actor, w.id));
+      return { results };
+    },
     'POST /alarm/trigger': async ({ body, actor }) => {
       const note = clean(body.text, 120);
       return { results: await raidAlarm({ text: `${nameOf(actor)} meldet einen Raid${note ? `: ${note}` : ''}`, source: 'dashboard', by: actor }) };

@@ -146,8 +146,13 @@ function fakeSinks() {
     if (req.method === 'POST' && u.pathname === '/discord/hook') { got.discord.push(JSON.parse(body)); res.writeHead(204); return res.end(); }
     if (req.method === 'GET' && u.pathname === '/callmebot/start.php') {
       got.callmebot.push(Object.fromEntries(u.searchParams));
+      // like the real page: a script first, then the text; problems come as "Error: ..."
+      const user = u.searchParams.get('user');
+      const msg = !user ? 'Error: No User specified. How to use CallMeBot API: ...'
+        : user === '@kein_anruf' ? 'Error: Calls disabled in the Telegram Security Settings. You might get some errors on the screen.'
+        : `Call to ${user} queued. You will receive the call in a few seconds.`;
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      return res.end('<p>Call to @basti_rust queued</p>');
+      return res.end(`<html><head><script>window.dataLayer = window.dataLayer || []; function gtag(){dataLayer.push(arguments);} gtag("config", "UA-1");</script></head><body><p>${msg}</p></body></html>`);
     }
     if (req.method === 'POST' && tw) { got.twilio.push({ sid: tw[1], auth: req.headers.authorization, ...Object.fromEntries(new URLSearchParams(body)) }); return json(201, { sid: 'CA1' }); }
     if (u.pathname === '/steam/ISteamUserStats/GetUserStatsForGame/v2/') {
@@ -486,7 +491,8 @@ async function rustplusCheck({ basti, tim }, sinks, rp) {
   assert.deepEqual([push.topic, push.title, push.message, push.priority, push.auth], ['raid-test', 'Test-Alarm', 'ausgelöst von Basti im Dashboard', 5, 'Bearer tk_secret']);
   assert.deepEqual([call.sid, call.To, call.From, call.auth], ['AC123', '+4915112345678', '+4930123456', `Basic ${Buffer.from('AC123:twilio_secret').toString('base64')}`]);
   assert.match(call.Twiml, /^<Response><Say language="de-DE">Test-Alarm\. ausgelöst von Basti im Dashboard<\/Say>/);
-  assert.deepEqual([tg.user, tg.lang, tg.rpt], ['@basti_rust', 'de-DE-Standard-A', '2']);
+  assert.deepEqual([tg.user, tg.lang, tg.rpt, tg.cc], ['@basti_rust', 'de-DE-Standard-A', '2', 'yes']);
+  assert.match(r.results.find(x => x.channel === 'Telegram-Anruf Basti').info, /^Call to @basti_rust queued/);
   assert.match(dc.content, /^@everyone \*\*Test-Alarm\*\*/);
   console.log('ok  alarm channels: push, Discord, Telegram call, phone call; secrets and numbers stay on the server');
 
@@ -592,6 +598,25 @@ async function rustplusCheck({ basti, tim }, sinks, rp) {
   assert.ok((await state('activity')).activity.some(x => x.kind === 'alarm-ack' && x.text === '🛡️ Basti kümmert sich um den Raid'));
   s.close();
   console.log('ok  raid alarm: Smart Alarm -> overlay event, push, Discord, calls, team chat; cooldown; !raid chat command; disarm; manual alarm');
+
+  // test call for one person: only their Telegram / phone, no push, no Discord; CallMeBot's own errors are reported
+  const pushes = () => sinks.got.ntfy.length + sinks.got.discord.length;
+  const [p0, c0, t0] = [pushes(), sinks.got.callmebot.length, sinks.got.twilio.length];
+  r = await ok(CLAN, 'POST', '/api/clan/alarm/test-call', { member_id: basti }, as(tim));
+  assert.deepEqual(r.results.map(x => `${x.channel}:${x.ok}`).sort(), ['Anruf Basti:true', 'Telegram-Anruf Basti:true']);
+  assert.deepEqual([pushes(), sinks.got.callmebot.length, sinks.got.twilio.length], [p0, c0 + 1, t0 + 1]);
+  assert.match(sinks.got.callmebot.at(-1).text, /^Test-Anruf\. Testanruf vom Clan-Dashboard für Basti\./);
+  await ok(CLAN, 'PATCH', `/api/clan/members/${tim}`, { telegram: '@kein_anruf' }, as(tim));
+  r = await ok(CLAN, 'POST', '/api/clan/alarm/test-call', { member_id: tim }, as(tim)); // works even with his alarm off
+  const tgTim = r.results.find(x => x.channel === 'Telegram-Anruf Tim');
+  assert.deepEqual([tgTim.ok, tgTim.error], [false, 'CallMeBot: Calls disabled in the Telegram Security Settings']);
+  a = await lastAlarm();
+  assert.deepEqual([a.source, a.test, a.text], ['test-call', 1, 'Testanruf an Tim']);
+  assert.ok((await state('activity')).activity.some(x => x.text === '📞 Testanruf an Tim'));
+  await ok(CLAN, 'PATCH', `/api/clan/members/${tim}`, { telegram: '', phone: '' }, as(tim));
+  r = await req(CLAN, 'POST', '/api/clan/alarm/test-call', { member_id: tim }, as(tim));
+  assert.deepEqual([r.status, r.json.error], [400, 'Für Tim ist weder Telegram-Name noch Handynummer eingetragen (unter Team bearbeiten).']);
+  console.log('ok  test call for one person: only their calls, CallMeBot errors shown, nothing to call refused');
 
   // the Rust server restarts: the dashboard notices and reconnects by itself (first retry after 5 s)
   rp.drop();

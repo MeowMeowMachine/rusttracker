@@ -408,6 +408,8 @@ dialog .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top
 .check-line input { flex-shrink: 0; }
 .contacts { display: grid; gap: 8px; }
 .callable { list-style: none; margin: 6px 0 12px; padding: 0; display: grid; gap: 5px; font-size: 14px; }
+.callable li { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: space-between; }
+.callable button { padding: 3px 10px; font-size: 13px; }
 .alarm-log { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: 14px; }
 .alarm-log time { color: var(--ash); font-size: 12px; }
 .alarm-log .results { display: flex; flex-wrap: wrap; gap: 3px 12px; margin-top: 3px; font-size: 13px; }
