@@ -360,6 +360,7 @@ const CAUSE_DE = { player: 'Spieler', Suicide: 'Selbstmord / F1 kill', Cold: 'K�
 const causeText = d => d.cause === 'player' ? esc(d.killer) : esc(CAUSE_DE[d.cause] || d.cause);
 const weaponName = w => (w || '').replace(/\.entity$|\.weapon$/, '');
 const hitText = h => `${esc(weaponName(h.weapon))} → ${esc(h.area)}, ${esc(h.distance)}, ${esc(h.old_hp)}→${esc(h.new_hp)} HP`;
+const posText = p => p ? `${Math.round(p.x)}, ${Math.round(p.z)}${p.sure === false ? ' <span title="später als 10 s nach dem Tod gedrückt, evtl. schon respawnt">(unsicher)</span>' : ''}` : '';
 const normPid = s => (s || '').trim().toLowerCase().replace(/^player_/, '');
 // Server player id of the killer: attacker of the "killed" combatlog row, else the most frequent player_* attacker
 function killerPid(d) {
@@ -464,12 +465,17 @@ async function renderDeaths() {
     <div class="card row"><span class="muted">Server-Player-ID suchen:</span><input id="pidQ" placeholder="player_69834341" value="${esc(pidQuery)}" onchange="pidQuery=this.value;renderMain()"></div>${pidSearch(data.deaths)}
     <h2>Tode nach Uhrzeit</h2>${hourChart(week, cfg)}
     <h2>Tode nach Wochentag</h2>${weekTable(week, cfg)}${legend(cfg)}
-    <h2>Alle Tode</h2><table class="list"><tr><th>Zeit</th><th>durch</th><th>Treffer auf dich (Combatlog)</th><th>Server</th></tr>
-    ${deaths.map(d => `<tr><td>${fmtTime(d.ts)}</td><td>${causeText(d)}</td>
+    <h2>Alle Tode</h2><table class="list"><tr><th>Zeit</th><th>durch</th><th>Position</th><th>Treffer auf dich (Combatlog)</th><th>Server</th></tr>
+    ${deaths.map(d => `<tr><td>${fmtTime(d.ts)}</td><td>${causeText(d)}</td><td class="muted">${posText(d.pos)}</td>
       <td class="muted">${d.combat ? d.combat.slice(0, 3).map(hitText).join('<br>') + (d.combat.length > 3 ? `<br>+${d.combat.length - 3} weitere` : '') : ''}</td>
       <td class="muted">${esc(S.servers.find(s => s.address?.split(':')[0] === d.server?.split(':')[0] || s.connect === d.server)?.name || d.server || '')}</td></tr>`).join('')}</table>
-    <p class="muted" style="font-size:12px">Combatlog-Details erscheinen nur, wenn du nach dem Tod in der F1-Konsole <code>combatlog</code> eingibst
-      (oder per <code>bind k combatlog</code> auf eine Taste legst). Das ist ein normaler Spielbefehl.</p>`;
+    <h2>Waypoints</h2><table class="list"><tr><th>Zeit</th><th>Position</th><th>Notiz</th><th>Server</th><th></th></tr>
+    ${(data.waypoints || []).map(w => `<tr><td>${fmtTime(w.ts)}</td><td class="muted">${posText(w)}</td>
+      <td><input value="${esc(w.note || '')}" placeholder="Notiz" onchange="wpNote(${w.id}, this.value)"></td>
+      <td class="muted">${esc(S.servers.find(s => s.address?.split(':')[0] === w.server?.split(':')[0] || s.connect === w.server)?.name || w.server || '')}</td>
+      <td><button class="small" onclick="wpDel(${w.id})">Entfernen</button></td></tr>`).join('') || '<tr><td class="muted">noch keine</td></tr>'}</table>
+    <p class="muted" style="font-size:12px">Empfohlen: <code>bind k "printpos;combatlog"</code> in der F1-Konsole. Nach dem Tod drücken: Treffer und Todesort werden gespeichert.
+      Im Spiel drücken: Die Position wird als Waypoint gespeichert. Mehrfaches Drücken ist egal, es wird nichts doppelt gezählt. Das sind normale Spielbefehle.</p>`;
 }
 const trackKiller = steam => act(async () => { const r = await api('POST', '/api/players', { steam }); sel = { kind: 'player', id: r.id }; });
 
@@ -575,6 +581,8 @@ const delBase = id => confirm('Basis entfernen?') && act(() => api('DELETE', `/a
 const setNotify = (id, on) => act(() => api('POST', `/api/players/${id}/notify`, { on }));
 const savePlayer = id => act(() => api('PUT', `/api/players/${id}`, { groups: [...document.querySelectorAll('.eGrp:checked')].map(c => Number(c.value)), server_id: Number($('#eSrv').value) || null, alias: $('#eAlias').value.trim() }));
 const addMember = gid => act(() => api('POST', `/api/groups/${gid}/members`, { player_id: $('#addMem').value }));
+const wpNote = (id, note) => api('PUT', `/api/waypoints/${id}`, { note });
+const wpDel = id => act(() => api('DELETE', `/api/waypoints/${id}`));
 const removeMember = (gid, pid) => act(() => api('DELETE', `/api/groups/${gid}/members/${pid}`));
 async function pollNow() { $('#pollInfo').textContent = 'Frage ab…'; await act(() => api('POST', '/api/poll')); }
 

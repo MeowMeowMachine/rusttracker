@@ -462,9 +462,17 @@ function scheduleSync() {
 // Rust writes "You died: killed by NAME (STEAMID)" and the combatlog table into output_log.txt.
 // We only read that text file; the game process is never touched, so anticheat has nothing to see.
 db.exec(`CREATE TABLE IF NOT EXISTS deaths (ts INTEGER PRIMARY KEY, cause TEXT, killer TEXT, killer_steam TEXT, server TEXT, combat TEXT)`);
+// printpos output: death position (first one shortly after a death) or a waypoint (any other time)
+try { db.exec('ALTER TABLE deaths ADD COLUMN pos TEXT'); } catch { /* column exists */ }
+db.exec('CREATE TABLE IF NOT EXISTS waypoints (ts INTEGER, x REAL, y REAL, z REAL, server TEXT, note TEXT, hidden INTEGER DEFAULT 0, PRIMARY KEY (ts, x, z))');
+try { db.exec('ALTER TABLE deaths ADD COLUMN alive_at INTEGER'); } catch { /* column exists */ } // first proof of the new life
+const POS_AFTER_DEATH = 60; // seconds after a death in which printpos can count as the death position
+const POS_SURE = 10;        // pressed this fast and no sign of a new life: "sicher", later: "unsicher"
+const DEATH_SLACK = 2;      // log timestamps are whole seconds
+const POS_DUP = { secs: 15, meters: 5 }; // repeated presses: same spot shortly after counts once
 const DEFAULT_RUST_LOG = process.platform === 'win32' ? 'C:/Program Files (x86)/Steam/steamapps/common/Rust/output_log.txt' : '';
 const rustLogPath = () => getSetting('rust_log', DEFAULT_RUST_LOG);
-let logPos = 0, logRest = '', logServer = '', logCombat = null, logFile = '';
+let logPos = 0, logRest = '', logServer = '', logCombat = null, logFile = '', logTs = 0;
 
 // one combatlog table row, sliced by the header's column positions
 function parseCombatRow(cols, line) {
@@ -476,6 +484,9 @@ function parseCombatRow(cols, line) {
 function handleLogLine(line) {
   const m = line.match(/^(\d{4}-\d\d-\d\dT[\d:.]+Z)\|[^|]*\|(.*)$/);
   if (!m) {
+    // console output may come without a timestamp: use the last one seen
+    const p = parsePos(line);
+    if (p) { finishCombat(); if (logTs) handlePos(logTs, p); return; }
     // combatlog rows have no timestamp; collect them while a table is open
     if (logCombat && /^\d+(\.\d+)?s\s/.test(line)) logCombat.rows.push(parseCombatRow(logCombat.cols, line));
     else if (logCombat && line.trim() === '') finishCombat();
@@ -483,8 +494,11 @@ function handleLogLine(line) {
   }
   finishCombat();
   const ts = Math.floor(Date.parse(m[1]) / 1000), msg = m[2];
+  logTs = ts;
   let x;
-  if ((x = msg.match(/^Connecting: (\S+)/))) logServer = x[1];
+  const p = parsePos(msg);
+  if (p) handlePos(ts, p);
+  else if ((x = msg.match(/^Connecting: (\S+)/))) logServer = x[1];
   else if ((x = msg.match(/^You died: (?:killed by )?(.+?)(?: \((\d{17})\))?\s*$/))) {
     const cause = x[2] ? 'player' : x[1];
     const killer = x[2] ? x[1].replace(/[\u200b]/g, '') : null;
@@ -495,6 +509,32 @@ function handleLogLine(line) {
     const cols = [...msg.matchAll(/\S+/g)].map(c => ({ name: c[0], at: c.index }));
     logCombat = { ts, cols, rows: [] };
   }
+}
+
+// "(123.45, 6.78, -901.23)" as printed by printpos; world coords: x east, z north, y height
+function parsePos(text) {
+  const m = text.trim().match(/^\(?\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\s*\)?$/);
+  return m ? { x: +m[1], y: +m[2], z: +m[3] } : null;
+}
+
+// Death position vs. waypoint. All of this is idempotent: re-reading the log after a restart
+// and pressing the bind several times change nothing.
+// - Within POS_AFTER_DEATH after the newest death the first press decides, later presses are ignored:
+//   proof of a new life before the press (see finishCombat) -> rejected, not a death position;
+//   otherwise stored as death position, "sure" only if pressed within POS_SURE.
+// - Later: a waypoint, unless the previous waypoint is the same spot a few seconds earlier.
+function handlePos(ts, p) {
+  const d = db.prepare('SELECT ts, pos, alive_at FROM deaths WHERE ts <= ? ORDER BY ts DESC LIMIT 1').get(ts);
+  if (d && ts - d.ts <= POS_AFTER_DEATH) {
+    if (d.pos) return;
+    const alive = d.alive_at != null && d.alive_at <= ts;
+    const pos = alive ? { rejected: 'neues Leben', ts } : { ...p, ts, sure: ts - d.ts <= POS_SURE };
+    db.prepare('UPDATE deaths SET pos=? WHERE ts=?').run(JSON.stringify(pos), d.ts);
+    return;
+  }
+  const w = db.prepare('SELECT ts, x, z FROM waypoints WHERE ts <= ? ORDER BY ts DESC LIMIT 1').get(ts);
+  if (w && ts - w.ts <= POS_DUP.secs && Math.hypot(w.x - p.x, w.z - p.z) <= POS_DUP.meters) return;
+  db.prepare('INSERT OR IGNORE INTO waypoints (ts, x, y, z, server) VALUES (?,?,?,?,?)').run(ts, p.x, p.y, p.z, logServer || null);
 }
 
 // A kill on you proves the killer was in-game at that moment: store it as an ingame sample (idempotent, also backfills old deaths)
@@ -510,13 +550,55 @@ function autoTrackKiller(steamId, name) {
   db.prepare('INSERT INTO players (steam_id, name, server_id, created) VALUES (?,?,?,?)').run(steamId, name, srv?.id ?? null, now());
 }
 
-// attach the combatlog (hits on you) to the latest death before it that has none yet (within 15 min)
+// Combatlog -> deaths. Every row gets an absolute time from the "time" column (seconds ago), so each hit
+// belongs to exactly one life: (previous death, this death]. Safe for every order of pressing:
+//  A) dead, spamming: the same hits again are recognised as duplicates, nothing doubles
+//  B) pressed dead, respawned, pressed again: hits after the death belong to the new life, not to it
+//  C) never pressed while dead, respawned, pressed later: hits before the death still go to it
+//  D) died twice (two killers), pressed only afterwards: the table is split, each death gets its own hits;
+//     if the table only holds part of them, later tables add the missing ones (union, not replace)
+// A row after a death (you were hit or hit something) proves the new life: stored as alive_at, and a death
+// position pressed at or after that moment is rejected (it was the respawn spot, not the death spot).
+const HIT_DUP_SECS = 1.5; // the same hit seen in two tables: times differ only by rounding
+const hitKey = h => [h.attacker, h.weapon, h.area, h.old_hp, h.new_hp, h.info].join('|');
+function mergeHits(old, add) {
+  const out = [...old];
+  for (const h of add)
+    if (!out.some(o => hitKey(o) === hitKey(h) && (o.at == null || Math.abs(o.at - h.at) <= HIT_DUP_SECS))) out.push(h);
+  return out.sort((x, y) => (x.at ?? 0) - (y.at ?? 0)).slice(-60);
+}
+
 function finishCombat() {
   if (!logCombat) return;
-  const hits = logCombat.rows.filter(r => r.target === 'you' && r.attacker !== 'you').slice(0, 30);
-  const d = db.prepare('SELECT ts FROM deaths WHERE ts <= ? AND ts >= ? AND combat IS NULL ORDER BY ts DESC LIMIT 1').get(logCombat.ts, logCombat.ts - 900);
-  if (d && hits.length) db.prepare('UPDATE deaths SET combat=? WHERE ts=?').run(JSON.stringify(hits), d.ts);
-  logCombat = null;
+  const c = logCombat; logCombat = null;
+  const rows = c.rows.map(r => ({ ...r, at: c.ts - parseFloat(r.time) })).filter(r => Number.isFinite(r.at));
+  if (!rows.length) return;
+  const deaths = db.prepare('SELECT ts, combat, pos, alive_at FROM deaths WHERE ts <= ? AND ts >= ? ORDER BY ts').all(c.ts, c.ts - 900);
+  if (!deaths.length) return;
+  let prevTs = db.prepare('SELECT ts FROM deaths WHERE ts < ? ORDER BY ts DESC LIMIT 1').get(deaths[0].ts)?.ts ?? -Infinity;
+
+  deaths.forEach((d, i) => {
+    const nextTs = deaths[i + 1]?.ts ?? Infinity;
+    // hits on you in this life
+    const own = rows.filter(r => r.target === 'you' && r.attacker !== 'you' && r.at > prevTs + DEATH_SLACK && r.at <= d.ts + DEATH_SLACK);
+    if (own.length) {
+      let old = []; try { old = d.combat ? JSON.parse(d.combat) : []; } catch {}
+      const merged = mergeHits(old, own);
+      if (merged.length !== old.length) db.prepare('UPDATE deaths SET combat=? WHERE ts=?').run(JSON.stringify(merged), d.ts);
+    }
+    // proof of the life after this death
+    const life = rows.filter(r => (r.target === 'you' || r.attacker === 'you') && r.at > d.ts + DEATH_SLACK && r.at <= nextTs + DEATH_SLACK);
+    if (life.length) {
+      const aliveAt = Math.floor(Math.min(...life.map(r => r.at)));
+      if (d.alive_at == null || aliveAt < d.alive_at) {
+        db.prepare('UPDATE deaths SET alive_at=? WHERE ts=?').run(aliveAt, d.ts);
+        let pos = null; try { pos = JSON.parse(d.pos); } catch {}
+        if (pos && !pos.rejected && pos.ts >= aliveAt)
+          db.prepare('UPDATE deaths SET pos=? WHERE ts=?').run(JSON.stringify({ rejected: 'neues Leben', ts: pos.ts }), d.ts);
+      }
+    }
+    prevTs = d.ts;
+  });
 }
 
 function readRustLog() {
@@ -647,6 +729,9 @@ const routes = {
     db.prepare('INSERT INTO bases (group_id, grid, size, note, created) VALUES (?,?,?,?,?)').run(id, grid, String(b.size || '').trim().slice(0, 40), String(b.note || '').trim().slice(0, 200), now());
     return { ok: true };
   },
+  // waypoints are only hidden, not deleted: re-reading the log after a restart must not bring them back
+  'PUT /api/waypoints/:id': (b, id) => { db.prepare('UPDATE waypoints SET note=? WHERE rowid=?').run(String(b.note || '').trim().slice(0, 200), id); return { ok: true }; },
+  'DELETE /api/waypoints/:id': (b, id) => { db.prepare('UPDATE waypoints SET hidden=1 WHERE rowid=?').run(id); return { ok: true }; },
   'DELETE /api/bases/:id': (b, id) => { db.prepare('DELETE FROM bases WHERE id=?').run(id); return { ok: true }; },
   'POST /api/groups/:id/members': (b, id) => {
     db.prepare('INSERT OR IGNORE INTO group_members VALUES (?,?)').run(id, Number(b.player_id));
@@ -682,7 +767,8 @@ const routes = {
   'GET /api/deaths': () => {
     readRustLog();
     const file = rustLogPath();
-    return { file, found: !!file && fs.existsSync(file), deaths: db.prepare('SELECT * FROM deaths ORDER BY ts DESC').all().map(d => ({ ...d, combat: d.combat ? JSON.parse(d.combat) : null })) };
+    return { file, found: !!file && fs.existsSync(file), deaths: db.prepare('SELECT * FROM deaths ORDER BY ts DESC').all().map(d => ({ ...d, combat: d.combat ? JSON.parse(d.combat) : null, pos: (p => p && !p.rejected ? p : null)(d.pos ? JSON.parse(d.pos) : null) })),
+      waypoints: db.prepare('SELECT rowid AS id, ts, x, y, z, server, note FROM waypoints WHERE hidden = 0 ORDER BY ts DESC').all() };
   },
   'POST /api/poll': async () => { await pollAll(); return state().poll; },
 

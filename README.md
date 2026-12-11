@@ -23,7 +23,14 @@ Everything is stored in `tracker.db` (SQLite). Status changes are logged and sho
 ## My deaths (Rust)
 The tracker reads Rust's own log file `output_log.txt` (Rust install folder; path in Settings) every 10 seconds.
 It records every "You died: killed by NAME (SteamID)" with time and server, plus the combatlog hits (weapon, body part,
-distance, HP) if you type `combatlog` in the F1 console after dying (or bind it: `bind k combatlog`).
+distance, HP) if you type `combatlog` in the F1 console after dying. Recommended bind: `bind k "printpos;combatlog"`.
+Pressing several times, respawning in between or pressing only after respawning is all safe:
+- Combatlog rows get an absolute time from the "time" column (seconds ago). Only hits between the previous death and the newest one
+  go to that death. Died several times before pressing: the table is split, each death gets its own hits. Partial tables are
+  merged (the same hit in two tables counts once), so later presses fill in what an earlier table was missing.
+- The first `printpos` within 60 s after a death becomes the death position ("unsicher" if later than 10 s). Any combatlog row after the
+  death (you were hit or hit something) proves you respawned: a position pressed at or after that moment is rejected.
+- Pressed while alive, the position is saved as a waypoint; repeated presses at the same spot are counted once.
 A new killer is tracked automatically (not put into any group). Each player page with a Steam ID has a
 "Kills an mir" section: timetable of their kills on you, their server player ids (`player_<n>` from the combatlog)
 and weapons used. "Meine Tode" has a search by server player id that says whether that person is in your list.
